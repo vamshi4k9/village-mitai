@@ -281,10 +281,17 @@ class InvoiceDetailSerializer(serializers.ModelSerializer):
 
 class StaffInvoiceSerializer(InvoiceDetailSerializer):
     """Orders as the staff dashboards see them: everything the customer sees
-    plus who delivered it and where their phone was."""
+    plus who delivered it, where their phone was, and who it is assigned to."""
+    assigned_to = serializers.SerializerMethodField()
 
     class Meta(InvoiceDetailSerializer.Meta):
-        pass
+        fields = InvoiceDetailSerializer.Meta.fields + ["assigned_to"]
+
+    def get_assigned_to(self, obj):
+        person = obj.assigned_to
+        if not person:
+            return None
+        return {"id": person.id, "name": person.get_full_name() or person.username}
 
     def get_delivery_proof(self, obj):
         photos = self.proof_photo_urls(obj)

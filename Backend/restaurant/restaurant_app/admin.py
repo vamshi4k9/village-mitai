@@ -9,7 +9,11 @@ from .models import Category, DeliveryFeeConfig, Item, NotificationEmail, Order,
 from .models import APIRequestLog, SiteConfig, StoreLocation, DeliveryCharge, Review, ReviewImage, AgentCustomerEntry, ItemImage
 from django.utils.html import format_html, format_html_join
 # Register your models here.
-admin.site.register(Category)
+@admin.register(Category)
+class CategoryAdmin(admin.ModelAdmin):
+    list_display = ("name", "is_hidden")
+    list_editable = ("is_hidden",)
+    list_filter = ("is_hidden",)
 
 class ItemImageInline(admin.TabularInline):
     # extra photos shown after the main image on the product page
@@ -27,10 +31,10 @@ class ItemImageInline(admin.TabularInline):
 @admin.register(Item)
 class ItemAdmin(admin.ModelAdmin):
     inlines = [ItemImageInline]
-    # sort_order, bestseller and available can be edited straight from the list
-    list_display = ("name", "category", "sort_order", "bestseller", "available", "piece_weight", "piece_price")
-    list_editable = ("sort_order", "bestseller", "available", "piece_weight", "piece_price")
-    list_filter = ("category", "bestseller", "available")
+    # sort_order, bestseller, available and hidden can be edited straight from the list
+    list_display = ("name", "category", "sort_order", "bestseller", "available", "is_hidden", "piece_weight", "piece_price")
+    list_editable = ("sort_order", "bestseller", "available", "is_hidden", "piece_weight", "piece_price")
+    list_filter = ("category", "bestseller", "available", "is_hidden")
     search_fields = ("name",)
     ordering = ("sort_order", "name")
 
@@ -131,8 +135,8 @@ class StoreLocationAdmin(admin.ModelAdmin):
 @admin.register(DeliveryCharge)
 class DeliveryChargeAdmin(admin.ModelAdmin):
     # the charge can be edited straight from the list
-    list_display = ("__str__", "up_to_km", "charge")
-    list_editable = ("up_to_km", "charge")
+    list_display = ("__str__", "up_to_km", "charge", "min_order_value")
+    list_editable = ("up_to_km", "charge", "min_order_value")
     ordering = ("up_to_km",)
 
 # ---- people -------------------------------------------------------------

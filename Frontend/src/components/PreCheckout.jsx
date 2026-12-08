@@ -452,6 +452,18 @@ export default function PreCheckout() {
       return;
     }
 
+    if (belowMinOrder) {
+      setPaymentPopup({
+        open: true,
+        status: "failure",
+        title: "Minimum Order Not Met",
+        message: `Orders to this address (${deliveryQuote.distance_km} km away) need items worth at least Rs.${minOrderValue}. Please add Rs.${minOrderShortfall.toFixed(2)} more.`,
+        type: "Delivery",
+      });
+      goTo("co-address");
+      return;
+    }
+
     if (deliveryMode === "scheduled" && !scheduledDate) {
       setDeliveryNotice("Please pick a delivery date");
       goTo("co-delivery");
@@ -711,6 +723,13 @@ export default function PreCheckout() {
 
   const notDeliverable = deliveryQuote && !deliveryQuote.deliverable;
 
+  // farther addresses can need a bigger order; 0 or missing means no minimum.
+  // Judged on the items after their own discounts, before the coupon.
+  const minOrderValue = Number(deliveryQuote?.min_order_value) || 0;
+  const belowMinOrder =
+    !notDeliverable && minOrderValue > 0 && discountedItemsTotal < minOrderValue;
+  const minOrderShortfall = Math.max(minOrderValue - discountedItemsTotal, 0);
+
   const itemDiscount = originalItemsTotal - discountedItemsTotal;
 
   const finalPayable =
@@ -831,6 +850,12 @@ export default function PreCheckout() {
               <p className="co-error co-notice">
                 Delivery is not available to the selected address ({deliveryQuote.distance_km} km away).
                 We deliver within {Number(deliveryQuote.max_delivery_km)} km.
+              </p>
+            )}
+            {belowMinOrder && (
+              <p className="co-error co-notice">
+                Orders to this address ({deliveryQuote.distance_km} km away) need items worth at
+                least Rs.{minOrderValue}. Add Rs.{minOrderShortfall.toFixed(2)} more to continue.
               </p>
             )}
 
@@ -1216,7 +1241,7 @@ export default function PreCheckout() {
             </div>
           </div>
 
-          <button className="co-btn pay" onClick={handlePayment} disabled={notDeliverable}>
+          <button className="co-btn pay" onClick={handlePayment} disabled={notDeliverable || belowMinOrder}>
             {isCod ? "Place Order" : "Pay"} Rs.{Number(finalPayable).toFixed(2)}
           </button>
         </div>

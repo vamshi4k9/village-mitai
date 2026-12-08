@@ -1,5 +1,5 @@
 import axios from "axios";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import "../styles/TableView.css";
 import { API_BASE_URL, API_BASE_URL_MEDIA } from "../constants";
 import { isPiece, formatWeight, formatQuantity } from "../utils/pricing";
@@ -45,6 +45,40 @@ function TableView({ invoices = [], userRole, setInvoices }) {
   const [storeFilter, setStoreFilter] = useState("");
   // order being closed with a delivery photo
   const [proofInvoice, setProofInvoice] = useState(null);
+  // admins only: delivery people orders can be assigned to
+  const [deliveryStaff, setDeliveryStaff] = useState([]);
+
+  useEffect(() => {
+    if (userRole !== "Admin") return;
+    const token = getStaffToken();
+    axios
+      .get(`${API_BASE_URL}/delivery-staff/`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      .then((res) => setDeliveryStaff(res.data))
+      .catch((err) => console.error("Failed to load delivery staff", err));
+  }, [userRole]);
+
+  // delivery people who work at the order's store (everyone when it has none)
+  const staffForInvoice = (invoice) =>
+    invoice.store
+      ? deliveryStaff.filter((p) => p.store_ids.includes(invoice.store.id))
+      : deliveryStaff;
+
+  const assignDelivery = async (invoiceId, personId) => {
+    try {
+      const token = getStaffToken();
+      const res = await axios.post(
+        `${API_BASE_URL}/order-detail/${invoiceId}/assign/`,
+        { delivery_user_id: personId || null },
+        { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+      );
+      setInvoices((prev) => prev.map((inv) => (inv.id === invoiceId ? res.data : inv)));
+    } catch (error) {
+      console.error("Error assigning delivery:", error);
+      alert(error.response?.data?.error || "Failed to assign the order.");
+    }
+  };
 
   const storeNames = [
     ...new Set(invoices.map((i) => i.store?.name).filter(Boolean)),
@@ -239,6 +273,12 @@ function TableView({ invoices = [], userRole, setInvoices }) {
                         {invoice.store.name}
                       </div>
                     )}
+                    {userRole === "Admin" && invoice.order_type !== "offline" && (
+                      <div className={`odash-assignee ${invoice.assigned_to ? "" : "unassigned"}`}>
+                        <i className="bi bi-person-badge" aria-hidden="true"></i>
+                        {invoice.assigned_to ? invoice.assigned_to.name : "Not assigned"}
+                      </div>
+                    )}
                     {invoice.delivery_date && invoice.order_type !== "offline" && (
                       <div className="odash-deliver">
                         <i className="bi bi-calendar-check" aria-hidden="true"></i>
@@ -301,6 +341,28 @@ function TableView({ invoices = [], userRole, setInvoices }) {
                       <span>Payment</span>
                       {invoice.payment_mode}
                     </p>
+
+                    {/* only the assigned delivery person sees the order */}
+                    {userRole === "Admin" && invoice.order_type !== "offline" && (
+                      <div className="odash-assign">
+                        <label htmlFor={`odash-assign-${invoice.id}`}>Delivery person</label>
+                        <select
+                          id={`odash-assign-${invoice.id}`}
+                          value={invoice.assigned_to?.id || ""}
+                          onChange={(e) => assignDelivery(invoice.id, e.target.value)}
+                        >
+                          <option value="">Not assigned</option>
+                          {staffForInvoice(invoice).map((p) => (
+                            <option key={p.id} value={p.id}>{p.name}</option>
+                          ))}
+                        </select>
+                        {staffForInvoice(invoice).length === 0 && (
+                          <span className="odash-assign-note">
+                            No delivery staff at this store. Tick the store on their staff account in the admin.
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     {/* store the order is made at and picked up from */}
                     {invoice.store && (
