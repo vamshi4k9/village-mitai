@@ -271,6 +271,46 @@
   color: #6b4f2a;
 }
 
+.odash-assignee {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #2f6b3a;
+}
+
+.odash-assignee.unassigned {
+  color: #b54708;
+}
+
+.odash-assign {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.odash-assign label {
+  font-weight: 600;
+  color: #6b4f2a;
+}
+
+.odash-assign select {
+  padding: 6px 10px;
+  border: 1px solid #e2cfb8;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.odash-assign-note {
+  flex-basis: 100%;
+  font-size: 0.8rem;
+  color: #b54708;
+}
+
 .odash-store-filter {
   display: flex;
   align-items: center;

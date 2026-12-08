@@ -58,6 +58,10 @@ SIMPLE_JWT = {
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
 }
 MAPBOX_TOKEN = config("MAPBOX_TOKEN", default="")
+# Google Routes API key (server key, Routes API enabled). Delivery distance is
+# the motorbike (two-wheeler) route from Google; Mapbox is used when this is
+# empty or Google cannot be reached.
+GOOGLE_MAPS_API_KEY = config("GOOGLE_MAPS_API_KEY", default="")
 GOOGLE_CLIENT_ID = "367509210442-mm65jklfj09mg82cs9isttne3je517pq.apps.googleusercontent.com"
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [

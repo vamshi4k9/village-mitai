@@ -104,11 +104,44 @@ def staff_store_scope(user):
     return store_ids
 
 
+def staff_role(user):
+    """The staff member's role ("admin", "maker", "delivery"...); superusers
+    count as admin. None for anyone else."""
+    if not user or not user.is_authenticated:
+        return None
+    if user.is_superuser:
+        return "admin"
+    profile = UserProfile.objects.filter(user=user).first()
+    return profile.role if profile else None
+
+
 def staff_can_see_invoice(user, invoice):
     scope = staff_store_scope(user)
     if scope is None:
         return False
+    # a delivery person sees only the orders given to them
+    if staff_role(user) == "delivery":
+        return invoice.assigned_to_id == user.id
     return scope == ALL_STORES or invoice.store_id in scope
+
+
+def delivery_staff(store_id=None):
+    """Active delivery people; with a store, only those working at it."""
+    people = User.objects.filter(is_active=True, userprofile__role="delivery")
+    if store_id:
+        people = people.filter(userprofile__stores=store_id)
+    return people.distinct().order_by("first_name", "username")
+
+
+def auto_assign_delivery(invoice):
+    """Give a new order to its store's delivery person when the store has
+    exactly one; with more, an admin picks one on the dashboard."""
+    if invoice.assigned_to_id or not invoice.store_id:
+        return
+    people = list(delivery_staff(invoice.store_id)[:2])
+    if len(people) == 1:
+        invoice.assigned_to = people[0]
+        invoice.save(update_fields=["assigned_to"])
 
 
 def is_staff_request(request):
@@ -223,6 +256,14 @@ def upload_image(request):
     return JsonResponse({"error": "Invalid request"}, status=400)
 
 
+def visible_items(queryset=None):
+    """Items shown on the website: not hidden themselves, nor in a hidden
+    category."""
+    if queryset is None:
+        queryset = Item.objects.all()
+    return queryset.filter(is_hidden=False, category__is_hidden=False)
+
+
 def ordered_items(queryset, *tie_breakers):
     """Display order for every item list:
     1. in-stock items before out-of-stock ones (even if they are bestsellers)
@@ -246,7 +287,7 @@ def search_items(request):
     if not words:
         return Response([])
 
-    items = Item.objects.select_related("category")
+    items = visible_items().select_related("category")
     for word in words:
         items = items.filter(
             Q(name__icontains=word) |
@@ -317,7 +358,8 @@ def create_order(request):
         return JsonResponse(response)
 
 class CategoryViewSet(ModelViewSet):
-    queryset = Category.objects.all()
+    # hidden categories are left out of the website
+    queryset = Category.objects.filter(is_hidden=False)
     serializer_class = CategorySerializer
 
 class ItemViewSet(ModelViewSet):
@@ -325,16 +367,18 @@ class ItemViewSet(ModelViewSet):
     serializer_class = ItemSerializer
 
     def get_queryset(self):
-        return ordered_items(Item.objects.prefetch_related("extra_images").annotate(
+        # a hidden item (or one in a hidden category) is not listed and its
+        # page gives 404
+        return ordered_items(visible_items().prefetch_related("extra_images").annotate(
             avg_rating=Avg("reviews__rating"),
             total_reviews=Count("reviews", distinct=True)
         ))
 
 class ItemsByCategoryAPIView(APIView):
     def get(self, request, category_name):
-        category = get_object_or_404(Category, name=category_name)
+        category = get_object_or_404(Category, name=category_name, is_hidden=False)
 
-        items = ordered_items(Item.objects.filter(category=category).prefetch_related("extra_images").annotate(
+        items = ordered_items(visible_items().filter(category=category).prefetch_related("extra_images").annotate(
             avg_rating=Avg("reviews__rating"),
             total_reviews=Count("reviews", distinct=True)
         ))
@@ -350,7 +394,7 @@ class ItemsByCategoryAPIView(APIView):
 
 class BestsellerItemsAPIView(APIView):
     def get(self, request):
-        bestsellers = ordered_items(Item.objects.filter(bestseller=True).prefetch_related("extra_images"))
+        bestsellers = ordered_items(visible_items().filter(bestseller=True).prefetch_related("extra_images"))
         serializer = ItemSerializer(bestsellers, many=True)
         return Response(serializer.data)
 
@@ -392,10 +436,12 @@ class CartViewSet(ModelViewSet):
     def get_queryset(self):
         session_key = self.get_session_key()
         user = self.request.user
+        # lines for items hidden since they were added drop out of the cart
+        lines = super().get_queryset().filter(item__is_hidden=False, item__category__is_hidden=False)
         if user.is_authenticated:
             claim_guest_cart(user, session_key)
-            return super().get_queryset().filter(user=user)
-        return super().get_queryset().filter(session_key=session_key, user__isnull=True)
+            return lines.filter(user=user)
+        return lines.filter(session_key=session_key, user__isnull=True)
 
     def create(self, request, *args, **kwargs):
         session_key = self.get_session_key()
@@ -405,6 +451,9 @@ class CartViewSet(ModelViewSet):
 
         if quantity < 1:
             return Response({"error": "Quantity must be at least 1"}, status=400)
+
+        if not visible_items().filter(id=item_id).exists():
+            return Response({"error": "This item is not available"}, status=400)
 
         # by-the-piece lines are only allowed for items set up to be sold that way
         if str(weight) == PIECE:
@@ -754,6 +803,7 @@ class CreateOrderView(APIView):
 
         address = None
         store_id = None
+        quote = None
 
         if address_id:
             try:
@@ -810,6 +860,22 @@ class CreateOrderView(APIView):
                 "original_price": mrp * qty,
                 "discounted": Decimal(str(item_data.get("discounted", 0) or 0)),
             })
+
+        # farther addresses can need a bigger order (set per distance slab;
+        # 0 means none). Checked on the items after their own discounts and
+        # before any coupon, the same total checkout shows. Online orders are
+        # created after payment, so they are logged, not refused.
+        min_order = Decimal(str(quote["min_order_value"] or 0)) if quote else Decimal("0")
+        if min_order > 0:
+            selling_total = sum((line["price"] for line in order_lines), Decimal("0"))
+            if selling_total < min_order:
+                if not razorpay_payment_id:
+                    msg = (
+                        f"Orders to this address ({quote['distance_km']} km away) need items "
+                        f"worth at least Rs.{min_order}. Please add Rs.{min_order - selling_total} more."
+                    )
+                    return Response({"error": msg, "message": msg}, status=status.HTTP_400_BAD_REQUEST)
+                print(f"Paid order {razorpay_payment_id} below minimum Rs.{min_order}: items Rs.{selling_total}")
 
         line_coupon = [Decimal("0.00")] * len(order_lines)
         line_free = [0] * len(order_lines)
@@ -869,6 +935,7 @@ class CreateOrderView(APIView):
             coupon=coupon,
             store_id=store_id
         )
+        auto_assign_delivery(invoice)
 
         # registration commission for the agent who registered this customer
         # (matched by email or mobile, not by username or browser)
@@ -1086,6 +1153,52 @@ class DeliverOrderView(APIView):
         serializer = StaffInvoiceSerializer(invoice, context={"proof_request": request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+class AssignDeliveryView(APIView):
+    """Admins give an order to a delivery person (or take it back with
+    delivery_user_id null). The person must work at the order's store."""
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, invoice_id):
+        if staff_role(request.user) != "admin":
+            return Response({"error": "Only admins can assign orders"}, status=status.HTTP_403_FORBIDDEN)
+
+        invoice = find_invoice(invoice_id)
+        if invoice is None or not staff_can_see_invoice(request.user, invoice):
+            return Response({"error": "Invoice not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        person_id = request.data.get("delivery_user_id")
+        person = None
+        if person_id:
+            person = delivery_staff(invoice.store_id).filter(id=person_id).first()
+            if person is None:
+                return Response({"error": "Pick a delivery person who works at this order's store"},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+        invoice.assigned_to = person
+        invoice.save(update_fields=["assigned_to"])
+        serializer = StaffInvoiceSerializer(invoice, context={"proof_request": request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def delivery_staff_list(request):
+    """Delivery people an admin can assign orders to, with their stores."""
+    if staff_role(request.user) != "admin":
+        return Response({"error": "Only admins can assign orders"}, status=status.HTTP_403_FORBIDDEN)
+    people = delivery_staff().prefetch_related("userprofile__stores")
+    return Response([
+        {
+            "id": p.id,
+            "name": p.get_full_name() or p.username,
+            "store_ids": [st.id for st in p.userprofile.stores.all()],
+        }
+        for p in people
+    ])
+
+
 class SubmitRatingView(generics.CreateAPIView):
     serializer_class = RatingSerializer
     permission_classes = [IsAuthenticated]
@@ -1104,10 +1217,13 @@ def get_all_transactions_and_invoices(request):
     if scope is None:
         return Response({"error": "Staff login required"}, status=status.HTTP_403_FORBIDDEN)
 
-    invoices = (Invoice.objects.select_related('store', 'address', 'coupon', 'delivered_by')
+    invoices = (Invoice.objects.select_related('store', 'address', 'coupon', 'delivered_by', 'assigned_to')
                 .prefetch_related('transactions', 'transactions__item', 'delivery_photos')
                 .order_by("-order_date"))
-    if scope != ALL_STORES:
+    if staff_role(request.user) == "delivery":
+        # only the orders given to this delivery person
+        invoices = invoices.filter(assigned_to=request.user)
+    elif scope != ALL_STORES:
         invoices = invoices.filter(store_id__in=scope)
     serializer = StaffInvoiceSerializer(invoices, many=True, context={"proof_request": request})
     return Response(serializer.data, status=status.HTTP_200_OK)
@@ -2070,8 +2186,8 @@ class SimilarItemsView(APIView):
     LIMIT = 8
 
     def get(self, request, item_id):
-        item = get_object_or_404(Item, id=item_id)
-        annotated = Item.objects.exclude(id=item.id).annotate(
+        item = get_object_or_404(visible_items(), id=item_id)
+        annotated = visible_items().exclude(id=item.id).annotate(
             avg_rating=Avg("reviews__rating"),
             total_reviews=Count("reviews", distinct=True),
         )

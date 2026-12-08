@@ -28,21 +28,46 @@ def straight_line_km(lat1, lng1, lat2, lng2):
     return 6371 * 2 * math.asin(math.sqrt(a))
 
 
-def road_distance_km(lat1, lng1, lat2, lng2):
+def google_bike_km(lat1, lng1, lat2, lng2):
+    """Motorbike route from the Google Routes API (two-wheeler mode, the
+    "bike" route of the Google Maps app), in km, in current traffic. None
+    when no key is set up or Google cannot be reached."""
+    if not settings.GOOGLE_MAPS_API_KEY:
+        return None
+    try:
+        response = requests.post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "X-Goog-Api-Key": settings.GOOGLE_MAPS_API_KEY,
+                # only the distance is needed; fewer fields cost less
+                "X-Goog-FieldMask": "routes.distanceMeters",
+            },
+            json={
+                "origin": {"location": {"latLng": {"latitude": lat1, "longitude": lng1}}},
+                "destination": {"location": {"latLng": {"latitude": lat2, "longitude": lng2}}},
+                "travelMode": "TWO_WHEELER",
+                "routingPreference": "TRAFFIC_AWARE",
+            },
+            timeout=6,
+        )
+        if not response.ok:
+            # Google's own reason (key restricted, billing off, quota...) so
+            # the log says why it fell back to Mapbox
+            print(f"Google distance lookup refused ({response.status_code}): {response.text[:300]}")
+            return None
+        routes = response.json().get("routes") or []
+        if routes and routes[0].get("distanceMeters") is not None:
+            return routes[0]["distanceMeters"] / 1000
+        print("Google distance lookup found no route; using Mapbox")
+    except Exception as e:
+        # any other failure (timeout, no network, bad reply) also falls back
+        print(f"Google distance lookup failed: {e}")
+    return None
+
+
+def mapbox_driving_km(lat1, lng1, lat2, lng2):
     """Driving distance from the Mapbox Directions API, in km, along the
-    fastest route in current traffic (the one a rider would actually take).
-
-    Returns (distance, source) where source is "mapbox", or "estimated" when
-    Mapbox could not be reached (straight line x ROAD_FACTOR).
-    Results are cached for an hour: the same address is checked on every visit
-    to checkout and again when the order is placed, and the traffic route
-    can change through the day.
-    """
-    key = f"traffic_km:{lat1:.5f},{lng1:.5f}:{lat2:.5f},{lng2:.5f}"
-    cached = cache.get(key)
-    if cached is not None:
-        return cached, "mapbox"
-
+    fastest route in current traffic. None when Mapbox cannot be reached."""
     try:
         response = requests.get(
             "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/"
@@ -53,26 +78,61 @@ def road_distance_km(lat1, lng1, lat2, lng2):
         response.raise_for_status()
         routes = response.json().get("routes") or []
         if routes:
-            km = routes[0]["distance"] / 1000
-            cache.set(key, km, 60 * 60)
-            return km, "mapbox"
+            return routes[0]["distance"] / 1000
     except Exception as e:
         print(f"Mapbox distance lookup failed: {e}")
+    return None
+
+
+def road_distance_km(lat1, lng1, lat2, lng2):
+    """Road distance in km the rider would actually cover.
+
+    Returns (distance, source), trying in turn:
+    - "google": Google's motorbike route (when GOOGLE_MAPS_API_KEY is set)
+    - "mapbox": Mapbox car route
+    - "estimated": straight line x ROAD_FACTOR, when neither can be reached
+    Results are cached for an hour: the same address is checked on every visit
+    to checkout and again when the order is placed, and the traffic route
+    can change through the day. Estimates are not cached.
+    """
+    key = f"route_km:{lat1:.5f},{lng1:.5f}:{lat2:.5f},{lng2:.5f}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    for source, lookup in (("google", google_bike_km), ("mapbox", mapbox_driving_km)):
+        km = lookup(lat1, lng1, lat2, lng2)
+        if km is not None:
+            cache.set(key, (km, source), 60 * 60)
+            return km, source
 
     # estimated road distance, so the charge is not far below the real one
     return straight_line_km(lat1, lng1, lat2, lng2) * ROAD_FACTOR, "estimated"
 
 
-def charge_for_distance(distance_km):
-    """Charge of the first slab that covers the distance. A distance beyond the
-    last slab (but still inside the delivery radius) uses the last slab."""
+def slab_for_distance(distance_km):
+    """The first slab that covers the distance. A distance beyond the last
+    slab (but still inside the delivery radius) uses the last slab. None when
+    no slabs are set up."""
     slabs = list(DeliveryCharge.objects.order_by("up_to_km"))
     if not slabs:
-        return DEFAULT_DELIVERY_CHARGE
+        return None
     for slab in slabs:
         if Decimal(str(distance_km)) <= slab.up_to_km:
-            return slab.charge
-    return slabs[-1].charge
+            return slab
+    return slabs[-1]
+
+
+def charge_for_distance(distance_km):
+    slab = slab_for_distance(distance_km)
+    return slab.charge if slab else DEFAULT_DELIVERY_CHARGE
+
+
+def min_order_for_distance(distance_km):
+    """Smallest item total accepted for this distance; 0 (no minimum) when the
+    slab leaves it empty or no slabs are set up."""
+    slab = slab_for_distance(distance_km)
+    return (slab.min_order_value or Decimal("0")) if slab else Decimal("0")
 
 
 # road distance is only looked up for this many stores, the nearest in a
@@ -103,6 +163,7 @@ def delivery_quote(latitude, longitude):
             "deliverable": True,
             "distance_km": None,
             "delivery_charge": DEFAULT_DELIVERY_CHARGE,
+            "min_order_value": Decimal("0"),
             "max_delivery_km": stores[0].max_delivery_km if stores else None,
             "distance_source": None,
             "store_id": None,
@@ -122,10 +183,13 @@ def delivery_quote(latitude, longitude):
             best = (deliverable, distance, store, source)
 
     deliverable, distance, store, source = best
+    slab = slab_for_distance(distance) if deliverable else None
     return {
         "deliverable": deliverable,
         "distance_km": round(distance, 1),
-        "delivery_charge": charge_for_distance(distance) if deliverable else None,
+        "delivery_charge": (slab.charge if slab else DEFAULT_DELIVERY_CHARGE) if deliverable else None,
+        # 0 means no minimum for this distance
+        "min_order_value": (slab.min_order_value or Decimal("0")) if slab else Decimal("0"),
         "max_delivery_km": store.max_delivery_km,
         "distance_source": source,
         **store_info(store),

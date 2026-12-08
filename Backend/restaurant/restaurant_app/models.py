@@ -126,6 +126,10 @@ class Category(models.Model):
     name = models.CharField(max_length=100)
     description = models.TextField(blank=True, null=True)
     image = models.ImageField(upload_to='categories/', blank=True, null=True)
+    is_hidden = models.BooleanField(
+        default=False,
+        help_text="Hide this category and all its items from the website."
+    )
 
     def __str__(self):
         return self.name
@@ -138,6 +142,10 @@ class Item(models.Model):
     discounted_price = models.DecimalField(max_digits=8, decimal_places=2,blank=True,null=True)
     image = models.ImageField(upload_to='items/', blank=True, null=True)
     available = models.BooleanField(default=True)
+    is_hidden = models.BooleanField(
+        default=False,
+        help_text="Hide this item from the website (unlike 'available', which shows it as out of stock)."
+    )
     bestseller = models.BooleanField(default=False)
     sort_order = models.PositiveIntegerField(
         blank=True,
@@ -574,6 +582,17 @@ class Invoice(models.Model):
     delivered_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name="deliveries"
     )
+    # delivery person the order is given to; only they (and admins) see it on
+    # the delivery dashboard. Set automatically when the store has a single
+    # delivery person, otherwise chosen by an admin.
+    assigned_to = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="assigned_orders",
+        limit_choices_to={"userprofile__role": "delivery"},
+    )
     delivered_latitude = models.FloatField(null=True, blank=True)
     delivered_longitude = models.FloatField(null=True, blank=True)
     delivered_location_accuracy = models.FloatField(
@@ -868,6 +887,15 @@ class DeliveryCharge(models.Model):
         help_text="This charge applies to distances up to this many km."
     )
     charge = models.DecimalField(max_digits=8, decimal_places=2)
+    min_order_value = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        default=0,
+        help_text="Smallest item total (after item discounts, before coupons) "
+                  "accepted for this distance. Empty or 0 means no minimum."
+    )
 
     class Meta:
         ordering = ["up_to_km"]
