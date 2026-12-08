@@ -25,6 +25,9 @@ BORDER = "#d8cfc4"
 CARD = "#f9f9f9"
 PAGE = "#f4f2f1"
 GREEN = "#1e6331"
+# links are blue and underlined so they stand out from the brown text
+LINK = "#1a5fb4"
+LINK_STYLE = f"color:{LINK};text-decoration:underline;"
 
 COUPON_TYPES = {"percent": "Percent off", "fixed": "Fixed amount off", "bogo": "Buy X Get Y Free"}
 PAYMENT_LABELS = {"CASH": "Cash on Delivery", "UPI": "Paid online (UPI)", "CARD": "Card", "ONLINE": "Paid online"}
@@ -85,6 +88,16 @@ def summary_row(label, value, color=TEXT, bold=False, top_border=False):
         f'<tr><td style="padding:5px 0;color:{color};{border}{weight}">{label}</td>'
         f'<td align="right" style="padding:5px 0;color:{color};{border}{weight}">{value}</td></tr>'
     )
+
+
+def coordinates_html(latitude, longitude):
+    """'12.956900, 77.701100' linked to that point on Google Maps, or a note
+    when the place has no map pin."""
+    if latitude is None or longitude is None:
+        return f'<span style="font-weight:400;color:{MUTED};">Not set (no map pin)</span>'
+    point = f"{float(latitude):.6f}, {float(longitude):.6f}"
+    url = f"https://www.google.com/maps?q={float(latitude):.6f},{float(longitude):.6f}"
+    return f'<a href="{url}" style="{LINK_STYLE}font-weight:400;">{point}</a>'
 
 
 def agent_name(user):
@@ -166,6 +179,10 @@ def build_order_email(invoice, transactions):
         info_row("Delivery date", delivery_date),
         info_row("Store (pick up from)", store_html),
     ])
+    if invoice.store:
+        order_rows += info_row(
+            "Store coordinates", coordinates_html(invoice.store.latitude, invoice.store.longitude)
+        )
 
     # ---- coupon
     coupon_html = ""
@@ -193,14 +210,21 @@ def build_order_email(invoice, transactions):
             lines += "<br>" + escape(a.address2)
         rows = [
             info_row("Name", escape(a.name or "-")),
-            info_row("Phone", f'<a href="tel:{escape(a.phone_number or "")}" style="color:{BROWN};">{escape(a.phone_number or "-")}</a>'),
+            info_row("Phone", f'<a href="tel:{escape(a.phone_number or "")}" style="{LINK_STYLE}">{escape(a.phone_number or "-")}</a>'),
             info_row("Address", lines or "-"),
+            info_row("Delivery coordinates", coordinates_html(a.latitude, a.longitude)),
         ]
-        if a.latitude and a.longitude:
+        if a.latitude is not None and a.longitude is not None:
             maps = f"https://www.google.com/maps/dir/?api=1&destination={a.latitude},{a.longitude}"
             if invoice.store:
                 maps += f"&origin={invoice.store.latitude},{invoice.store.longitude}"
-            rows.append(info_row("Map", f'<a href="{maps}" style="color:{BROWN};">Open route from the store</a>'))
+            # a button, so it is clearly something to tap
+            rows.append(info_row(
+                "Map",
+                f'<a href="{maps}" style="display:inline-block;padding:8px 14px;border-radius:6px;'
+                f'background:{LINK};color:#ffffff;text-decoration:none;font-weight:600;font-size:13px;">'
+                f'Open route in Google Maps</a>',
+            ))
         address_html = card("Delivery Address", f'<table role="presentation" width="100%">{"".join(rows)}</table>')
 
     # ---- items, with the prices saved at checkout
@@ -311,7 +335,7 @@ def build_order_email(invoice, transactions):
         <a href="{tracking_url}" style="{button}background:#ebe5df;color:{BROWN};">Track Order</a>
       </td></tr>
       <tr><td align="center" style="padding:10px 4px 0;font-size:12px;color:{MUTED};">
-        Catalogue: <a href="{catalogue_url}" style="color:{BROWN};">{catalogue_url}</a>
+        Catalogue: <a href="{catalogue_url}" style="{LINK_STYLE}">{catalogue_url}</a>
       </td></tr>
     </table>
 
