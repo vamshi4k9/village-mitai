@@ -475,3 +475,425 @@ class DistanceMinOrderTests(CouponTestBase):
         with self.km(8):
             res = self.order(100)
         self.assertEqual(res.status_code, 201, res.data)
+
+
+class ReferralWalletTests(CouponTestBase):
+    """Referral campaigns, wallet money, gift vouchers and claiming rewards."""
+
+    def setUp(self):
+        super().setUp()
+        from .models import ReferralCampaign
+        self.Campaign = ReferralCampaign
+        self.asha = self.customer("asha")      # refers
+        self.ravi = self.customer("ravi")      # is referred
+
+    def customer(self, name):
+        user = User.objects.create(username=name, first_name=name.title())
+        UserProfile.objects.create(user=user, role="user")
+        return user
+
+    def code(self, user):
+        return UserProfile.objects.get(user=user).referral_code
+
+    def campaign(self, **kwargs):
+        defaults = dict(name="Diwali", reward_type="product", reward_weight="500")
+        defaults.update(kwargs)
+        return self.Campaign.objects.create(**defaults)
+
+    def refer(self):
+        self.client.force_authenticate(self.ravi)
+        return self.client.post("/api/referral/apply/", {"code": self.code(self.asha).lower()}, format="json")
+
+    def place(self, user=None, **extra):
+        self.client.force_authenticate(user or self.ravi)
+        data = {"payment_mode": "CASH", "net_amount": 400, "discount": 0,
+                "cart_items": [{"id": self.laddu.id, "quantity": 1, "price": 400, "weight": "1000"}]}
+        data.update(extra)
+        return self.client.post("/api/create-order/", data, format="json")
+
+    def deliver(self, invoice_id):
+        invoice = Invoice.objects.get(id=invoice_id)
+        invoice.status = "DELIVERED"
+        invoice.save()
+        return invoice
+
+    def test_every_account_gets_a_unique_code(self):
+        codes = {self.code(self.asha), self.code(self.ravi)}
+        self.assertEqual(len(codes), 2)
+        self.assertTrue(all(c and c.startswith("VM") for c in codes))
+
+    def test_referral_rules(self):
+        self.client.force_authenticate(self.asha)
+        res = self.client.post("/api/referral/apply/", {"code": self.code(self.asha)}, format="json")
+        self.assertEqual(res.status_code, 400)  # own code
+        res = self.client.post("/api/referral/apply/", {"code": "NOPE"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.refer().status_code, 200)
+        self.assertEqual(self.refer().status_code, 400)  # only once
+        # not after the first order
+        late = self.customer("late")
+        self.place(user=late)
+        self.client.force_authenticate(late)
+        res = self.client.post("/api/referral/apply/", {"code": self.code(self.asha)}, format="json")
+        self.assertEqual(res.status_code, 400)
+
+    def test_register_with_referral_code(self):
+        res = self.client.post("/api/register/", {
+            "username": "new", "password": "x-Secret-123", "email": "n@x.com", "phone": "9876543210",
+            "referral_code": self.code(self.asha),
+        }, format="json")
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(UserProfile.objects.get(user__username="new").referred_by, self.asha)
+        res = self.client.post("/api/register/", {
+            "username": "new2", "password": "x-Secret-123", "phone": "9876543210", "referral_code": "BAD",
+        }, format="json")
+        self.assertEqual(res.status_code, 400)
+
+    def test_reward_on_first_delivered_order_only(self):
+        from .models import WalletEntry
+        self.campaign()
+        self.refer()
+        first = self.place().data["invoice_id"]
+        self.assertEqual(WalletEntry.objects.filter(user=self.asha).count(), 0)  # not yet delivered
+        self.deliver(first)
+        second = self.place().data["invoice_id"]
+        self.deliver(second)
+        rewards = WalletEntry.objects.filter(user=self.asha, kind="referral")
+        self.assertEqual(rewards.count(), 1)
+        self.assertEqual((rewards[0].reward_type, rewards[0].reward_weight), ("product", "500"))
+
+    def test_no_campaign_no_reward(self):
+        from .models import WalletEntry
+        self.campaign(is_active=False)
+        self.refer()
+        self.deliver(self.place().data["invoice_id"])
+        self.assertFalse(WalletEntry.objects.filter(user=self.asha).exists())
+
+    def test_claim_free_sweets_from_allowed_category(self):
+        from .models import Transaction
+        campaign = self.campaign()
+        campaign.categories.add(self.snacks)
+        self.refer()
+        self.deliver(self.place().data["invoice_id"])
+        self.client.force_authenticate(self.asha)
+        wallet = self.client.get("/api/wallet/").data
+        reward = wallet["rewards"][0]
+        self.assertEqual([i["id"] for i in reward["items"]], [self.barfi.id])
+        # an item outside the campaign is refused
+        res = self.place(user=self.asha, reward_claims=[{"reward_id": reward["id"], "item_id": self.laddu.id}])
+        self.assertEqual(res.status_code, 400)
+        res = self.place(user=self.asha, reward_claims=[{"reward_id": reward["id"], "item_id": self.barfi.id}])
+        self.assertEqual(res.status_code, 201, res.data)
+        free = Transaction.objects.get(invoice_id=res.data["invoice_id"], is_reward=True)
+        self.assertEqual((free.item, free.weight, free.item_amount, free.mrp_price),
+                         (self.barfi, "500", Decimal("0"), Decimal("300")))
+        # used up
+        res = self.place(user=self.asha, reward_claims=[{"reward_id": reward["id"], "item_id": self.barfi.id}])
+        self.assertEqual(res.status_code, 400)
+        # cancelling gives it back
+        self.client.force_authenticate(self.asha)
+        invoice_id = Invoice.objects.filter(user=self.asha, claimed_rewards__isnull=False).first().id
+        self.assertEqual(self.client.post(f"/api/cancel-order/{invoice_id}/").status_code, 200)
+        self.assertEqual(len(self.client.get("/api/wallet/").data["rewards"]), 1)
+
+    def test_money_reward_only_off_allowed_items(self):
+        campaign = self.campaign(reward_type="money", reward_amount=Decimal("150"), reward_weight="")
+        campaign.items.add(self.laddu)
+        self.refer()
+        self.deliver(self.place().data["invoice_id"])
+        self.client.force_authenticate(self.asha)
+        reward_id = self.client.get("/api/wallet/").data["rewards"][0]["id"]
+        # barfi alone: nothing the reward can be used on
+        res = self.place(user=self.asha, net_amount=150, reward_claims=[{"reward_id": reward_id}],
+                         cart_items=[{"id": self.barfi.id, "quantity": 1, "price": 150, "weight": "250"}])
+        self.assertEqual(res.status_code, 400)
+        res = self.place(user=self.asha, reward_claims=[{"reward_id": reward_id}])
+        self.assertEqual(res.status_code, 201, res.data)
+        invoice = Invoice.objects.get(id=res.data["invoice_id"])
+        self.assertEqual((invoice.reward_discount, invoice.amount_due), (Decimal("150"), Decimal("250")))
+
+    def test_gift_voucher_and_wallet_payment(self):
+        from .models import GiftVoucher, WalletEntry
+        voucher = GiftVoucher.objects.create()
+        self.assertEqual((voucher.amount, len(voucher.code)), (Decimal("500"), 10))
+        self.client.force_authenticate(self.ravi)
+        self.assertEqual(len(voucher.pin), 6)
+        res = self.client.post("/api/wallet/redeem-voucher/", {"code": voucher.code}, format="json")
+        self.assertEqual(res.status_code, 400)  # PIN needed
+        res = self.client.post("/api/wallet/redeem-voucher/",
+                               {"code": voucher.code.lower(), "pin": voucher.pin}, format="json")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["balance"], Decimal("500"))
+        res = self.client.post("/api/wallet/redeem-voucher/", {"code": voucher.code, "pin": voucher.pin}, format="json")
+        self.assertEqual(res.status_code, 400)  # used once only
+        # more than the balance is refused
+        self.assertEqual(self.place(wallet_amount=600, net_amount=800).status_code, 400)
+        # wallet covers the whole order
+        res = self.place(payment_mode="WALLET", wallet_amount=400)
+        self.assertEqual(res.status_code, 201, res.data)
+        invoice = Invoice.objects.get(id=res.data["invoice_id"])
+        self.assertEqual((invoice.wallet_amount, invoice.amount_due), (Decimal("400"), Decimal("0")))
+        self.assertEqual(WalletEntry.balance(self.ravi), Decimal("100"))
+        # wallet does not cover this one
+        self.assertEqual(self.place(payment_mode="WALLET", wallet_amount=100).status_code, 400)
+        # part paid from the wallet, the rest in cash
+        res = self.place(wallet_amount=100)
+        self.assertEqual(Invoice.objects.get(id=res.data["invoice_id"]).amount_due, Decimal("300"))
+        self.assertEqual(WalletEntry.balance(self.ravi), Decimal("0"))
+        # a cancelled order puts the money back, once
+        self.client.force_authenticate(self.ravi)
+        self.client.post(f"/api/cancel-order/{invoice.id}/")
+        Invoice.objects.get(id=invoice.id).save()
+        self.assertEqual(WalletEntry.balance(self.ravi), Decimal("400"))
+
+
+class DeliveryEarningsTests(TestCase):
+    def setUp(self):
+        from .models import StoreLocation
+        self.client = APIClient()
+        self.store = StoreLocation.objects.create(name="Main", latitude=12.95, longitude=77.70)
+        self.ravi = self.staff("ravi", delivery_pay_type="flat", delivery_pay_value=Decimal("30"))
+        self.suresh = self.staff("suresh", delivery_pay_type="percent", delivery_pay_value=Decimal("5"))
+
+    def staff(self, name, role="delivery", **profile_fields):
+        user = User.objects.create(username=name)
+        profile = UserProfile.objects.create(user=user, role=role, **profile_fields)
+        profile.stores.add(self.store)
+        return user
+
+    def order(self, person, total="400"):
+        return Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal(total),
+                                      store=self.store, assigned_to=person)
+
+    def test_pay_flat_and_percent_and_hidden_after_delivery(self):
+        a, b = self.order(self.ravi), self.order(self.suresh)
+        for invoice in (a, b):
+            invoice.status = "DELIVERED"
+            invoice.save()
+        a.refresh_from_db(); b.refresh_from_db()
+        self.assertEqual((a.delivery_pay, b.delivery_pay), (Decimal("30.00"), Decimal("20.00")))
+        open_order = self.order(self.ravi)
+        self.client.force_authenticate(self.ravi)
+        ids = {row["id"] for row in self.client.get("/api/all-transactions-invoices/").data}
+        self.assertEqual(ids, {open_order.id})  # delivered order and customer details gone
+        self.assertEqual(self.client.get(f"/api/order-detail/{a.id}/").status_code, 404)
+        earnings = self.client.get("/api/delivery/earnings/").data
+        self.assertEqual(earnings["total"], {"earnings": Decimal("30.00"), "orders": 1})
+        self.assertEqual(earnings["current_month"]["orders"], 1)
+        self.assertEqual(earnings["last_month"]["orders"], 0)
+        self.assertNotIn("address", earnings["orders"][0])
+
+    def test_nearest_on_duty_gets_new_order(self):
+        from .views import auto_assign_delivery
+        self.client.force_authenticate(self.ravi)
+        self.client.post("/api/delivery/location/", {"latitude": 12.99, "longitude": 77.75}, format="json")
+        invoice = self.order(None)
+        auto_assign_delivery(invoice)
+        self.assertEqual(invoice.assigned_to, self.ravi)  # only one on duty
+        self.client.force_authenticate(self.suresh)
+        self.client.post("/api/delivery/location/", {"latitude": 12.951, "longitude": 77.701}, format="json")
+        invoice = self.order(None)
+        auto_assign_delivery(invoice)
+        self.assertEqual(invoice.assigned_to, self.suresh)  # nearer the store
+        UserProfile.objects.filter(role="delivery").update(location_updated_at=timezone.now() - timedelta(hours=1))
+        invoice = self.order(None)
+        auto_assign_delivery(invoice)
+        self.assertIsNone(invoice.assigned_to)  # nobody on duty: admin picks
+
+    def test_only_delivery_staff_send_location(self):
+        customer = User.objects.create(username="c")
+        self.client.force_authenticate(customer)
+        res = self.client.post("/api/delivery/location/", {"latitude": 1, "longitude": 1}, format="json")
+        self.assertEqual(res.status_code, 403)
+
+
+class AgentMonthlyCommissionTests(TestCase):
+    def test_current_and_last_month(self):
+        from .utils.rewards import month_bounds
+        agent = User.objects.create(username="agent")
+        UserProfile.objects.create(user=agent, role="agent")
+        this_month, last_month = month_bounds()
+        for when, amount, state in [(this_month + timedelta(hours=1), "50", "ORDERED"),
+                                    (last_month + timedelta(hours=1), "20", "DELIVERED"),
+                                    (last_month + timedelta(hours=2), "99", "CANCELLED")]:
+            inv = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("100"),
+                                         agent=agent, agent_commission=Decimal(amount), status=state)
+            Invoice.objects.filter(id=inv.id).update(order_date=when)
+        client = APIClient()
+        client.force_authenticate(agent)
+        stats = client.get("/api/agent-dashboard/").data["stats"]
+        self.assertEqual((stats["commission_current_month"], stats["commission_last_month"]),
+                         (Decimal("50"), Decimal("20")))
+
+
+class GiftCardPurchaseTests(TestCase):
+    """Gift cards bought online: paid with Razorpay, code + PIN, expiry."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.buyer = User.objects.create(username="buyer")
+        UserProfile.objects.create(user=self.buyer, role="user")
+        self.friend = User.objects.create(username="friend")
+        UserProfile.objects.create(user=self.friend, role="user")
+        patcher = mock.patch("restaurant_app.views.razorpay_signature_valid", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def razorpay_order(self, amount=1000, user=None, purpose="gift_card", paid=True):
+        return {"id": "order_1", "amount": amount * 100, "amount_paid": amount * 100 if paid else 0,
+                "currency": "INR",
+                "notes": {"purpose": purpose, "user_id": str((user or self.buyer).id)}}
+
+    def buy(self, order, payment_id="pay_1"):
+        self.client.force_authenticate(self.buyer)
+        with mock.patch("restaurant_app.views.client") as rzp:
+            rzp.order.fetch.return_value = order
+            return self.client.post("/api/gift-cards/buy/", {
+                "razorpay_order_id": "order_1", "razorpay_payment_id": payment_id, "razorpay_signature": "s",
+            }, format="json")
+
+    def test_order_amount_limits_and_notes(self):
+        self.client.force_authenticate(self.buyer)
+        with mock.patch("restaurant_app.views.client") as rzp:
+            rzp.order.create.return_value = {"id": "order_1", "amount": 100000, "currency": "INR"}
+            self.assertEqual(self.client.post("/api/gift-cards/order/", {"amount": 50}, format="json").status_code, 400)
+            self.assertEqual(self.client.post("/api/gift-cards/order/", {"amount": 99999}, format="json").status_code, 400)
+            res = self.client.post("/api/gift-cards/order/", {"amount": 1000}, format="json")
+            self.assertEqual(res.status_code, 200, res.data)
+            sent = rzp.order.create.call_args[0][0]
+            self.assertEqual((sent["amount"], sent["notes"]["purpose"]), (100000, "gift_card"))
+
+    def test_buy_then_anyone_redeems_with_pin(self):
+        from .models import GiftVoucher, WalletEntry
+        res = self.buy(self.razorpay_order(1000))
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(res.data["amount"], Decimal("1000"))
+        self.assertEqual(len(res.data["pin"]), 6)
+        days = (res.data["valid_to"] - timezone.now()).days
+        self.assertIn(days, (364, 365))
+        # a retry gives the same card
+        self.assertEqual(self.buy(self.razorpay_order(1000)).data["code"], res.data["code"])
+        self.assertEqual(GiftVoucher.objects.count(), 1)
+        # the buyer's list shows the PIN
+        listed = self.client.get("/api/gift-cards/").data["cards"]
+        self.assertEqual((listed[0]["pin"], listed[0]["status"]), (res.data["pin"], "active"))
+        # a friend redeems it into their own wallet
+        self.client.force_authenticate(self.friend)
+        r = self.client.post("/api/wallet/redeem-voucher/", {"code": res.data["code"], "pin": res.data["pin"]}, format="json")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(WalletEntry.balance(self.friend), Decimal("1000"))
+        self.client.force_authenticate(self.buyer)
+        self.assertEqual(self.client.get("/api/gift-cards/").data["cards"][0]["status"], "redeemed")
+
+    def test_payment_checks(self):
+        from .models import GiftVoucher
+        self.assertEqual(self.buy(self.razorpay_order(purpose="")).status_code, 400)  # a checkout payment
+        self.assertEqual(self.buy(self.razorpay_order(user=self.friend)).status_code, 400)  # someone else's
+        self.assertEqual(self.buy(self.razorpay_order(paid=False)).status_code, 400)
+        self.assertEqual(GiftVoucher.objects.count(), 0)
+
+    def test_expired_and_locked(self):
+        from .models import GiftVoucher
+        card = GiftVoucher.objects.create(amount=500, valid_to=timezone.now() - timedelta(days=1))
+        self.client.force_authenticate(self.friend)
+        r = self.client.post("/api/wallet/redeem-voucher/", {"code": card.code, "pin": card.pin}, format="json")
+        self.assertIn("expired", r.data["error"])
+        card = GiftVoucher.objects.create(amount=500)
+        wrong = "000000" if card.pin != "000000" else "111111"
+        for _ in range(GiftVoucher.MAX_PIN_ATTEMPTS):
+            r = self.client.post("/api/wallet/redeem-voucher/", {"code": card.code, "pin": wrong}, format="json")
+            self.assertEqual(r.status_code, 400)
+        r = self.client.post("/api/wallet/redeem-voucher/", {"code": card.code, "pin": card.pin}, format="json")
+        self.assertIn("locked", r.data["error"])
+
+
+class ReviewFixTests(TestCase):
+    """Fixes from the review of the referral / wallet / delivery pay work."""
+
+    def setUp(self):
+        from .models import StoreLocation
+        self.client = APIClient()
+        self.store = StoreLocation.objects.create(name="Main", latitude=12.95, longitude=77.70)
+        self.admin = User.objects.create(username="boss", is_superuser=True)
+        self.ravi = User.objects.create(username="ravi")
+        p = UserProfile.objects.create(user=self.ravi, role="delivery", delivery_pay_value=Decimal("25"))
+        p.stores.add(self.store)
+
+    def test_admin_closing_order_pays_assigned_delivery_person(self):
+        invoice = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("300"),
+                                         store=self.store, assigned_to=self.ravi)
+        invoice.delivered_by = self.admin
+        invoice.status = "DELIVERED"
+        invoice.save()
+        invoice.refresh_from_db()
+        self.assertEqual((invoice.delivery_paid_to, invoice.delivery_pay), (self.ravi, Decimal("25.00")))
+        self.client.force_authenticate(self.ravi)
+        self.assertEqual(self.client.get("/api/delivery/earnings/").data["total"]["orders"], 1)
+
+    def test_reward_only_on_first_delivered_order(self):
+        from .models import ReferralCampaign, WalletEntry
+        asha, friend = User.objects.create(username="asha"), User.objects.create(username="friend")
+        UserProfile.objects.create(user=asha, role="user")
+        UserProfile.objects.create(user=friend, role="user", referred_by=asha)
+        first = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("100"), user=friend)
+        first.status = "DELIVERED"
+        first.save()  # no campaign running then: no reward
+        ReferralCampaign.objects.create(name="Now", reward_type="money", reward_amount=Decimal("50"))
+        second = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("100"), user=friend)
+        second.status = "DELIVERED"
+        second.save()
+        self.assertFalse(WalletEntry.objects.filter(user=asha).exists())
+
+    def test_wallet_order_cannot_be_reopened(self):
+        invoice = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("100"),
+                                         store=self.store, wallet_amount=Decimal("40"), status="CANCELLED")
+        self.client.force_authenticate(self.admin)
+        res = self.client.patch(f"/api/order-detail/{invoice.id}/", {"status": "ORDERED"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        plain = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("100"),
+                                       store=self.store, status="CANCELLED")
+        res = self.client.patch(f"/api/order-detail/{plain.id}/", {"status": "ORDERED"}, format="json")
+        self.assertEqual(res.status_code, 200)
+
+    def test_razorpay_amount_keeps_paise(self):
+        import json
+        with mock.patch("restaurant_app.views.client") as rzp:
+            rzp.order.create.return_value = {"id": "o"}
+            self.client.post("/api/create-order-razor/", json.dumps({"amount": 399.5}), content_type="application/json")
+            self.assertEqual(rzp.order.create.call_args[0][0]["amount"], 39950)
+
+
+class DeliveryEarningsPeriodTests(TestCase):
+    def test_weeks_and_date_range(self):
+        from .utils.rewards import week_bounds
+        person = User.objects.create(username="ravi")
+        UserProfile.objects.create(user=person, role="delivery")
+        this_week, last_week = week_bounds()
+        days = [this_week + timedelta(hours=10), last_week + timedelta(days=1, hours=10),
+                last_week + timedelta(days=1, hours=15)]
+        for when, pay in zip(days, ["30", "20", "25"]):
+            inv = Invoice.objects.create(payment_mode="CASH", delivery_time=1, net_amount=Decimal("100"))
+            Invoice.objects.filter(id=inv.id).update(status="DELIVERED", delivered_at=when,
+                                                     delivery_paid_to=person, delivery_pay=Decimal(pay))
+        client = APIClient()
+        client.force_authenticate(person)
+        data = client.get("/api/delivery/earnings/").data
+        self.assertEqual(data["current_week"], {"earnings": Decimal("30.00"), "orders": 1})
+        self.assertEqual(data["last_week"], {"earnings": Decimal("45.00"), "orders": 2})
+        self.assertIsNone(data["period"])
+        day = days[1].date().isoformat()
+        data = client.get(f"/api/delivery/earnings/?from={day}&to={day}").data
+        self.assertEqual((data["period"]["earnings"], data["period"]["orders"]), (Decimal("45.00"), 2))
+        self.assertEqual(len(data["orders"]), 2)
+        self.assertEqual(data["daily"][0]["orders"], 2)
+        self.assertEqual(client.get("/api/delivery/earnings/?from=2026-12-10&to=2026-12-01").status_code, 400)
+        self.assertEqual(client.get("/api/delivery/earnings/?from=bad").status_code, 400)
+
+    def test_admin_picks_person(self):
+        person = User.objects.create(username="ravi")
+        UserProfile.objects.create(user=person, role="delivery")
+        admin = User.objects.create(username="boss", is_superuser=True)
+        client = APIClient()
+        client.force_authenticate(admin)
+        self.assertEqual(client.get("/api/delivery/earnings/").status_code, 404)
+        self.assertEqual(client.get(f"/api/delivery/earnings/?delivery_user_id={person.id}").status_code, 200)

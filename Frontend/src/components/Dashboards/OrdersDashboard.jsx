@@ -9,12 +9,13 @@ import { getStaffToken } from "../../utils/staffAuth";
 const SUBTITLES = {
   Admin: "All orders, from preparation to delivery",
   Maker: "Orders being prepared",
-  Delivery: "Orders to ship and deliver",
+  Delivery: "Orders to deliver. Delivered orders move to your earnings.",
 };
 
 // The order page behind the Admin, Maker and Delivery dashboards. All three
 // load the same orders; TableView decides what each role sees and can change.
-function OrdersDashboard({ userRole }) {
+// top: optional panel above the orders (the delivery dashboard's earnings)
+function OrdersDashboard({ userRole, top = null }) {
   const [invoices, setInvoices] = useState([]);
   const [loading, setLoading] = useState(true);
   // "" | "login" | "failed"
@@ -70,6 +71,7 @@ function OrdersDashboard({ userRole }) {
         </>
       }
     >
+      {error !== "login" && top}
       {error === "login" ? (
         <div className="dash-message">
           <i className="bi bi-lock" aria-hidden="true"></i>
@@ -94,7 +96,13 @@ function OrdersDashboard({ userRole }) {
           Loading orders...
         </div>
       ) : (
-        <TableView invoices={invoices} setInvoices={setInvoices} userRole={userRole} />
+        <TableView
+          // a delivered order leaves the delivery person's list straight away
+          // (it moves to their earnings, without the customer's details)
+          invoices={userRole === "Delivery" ? invoices.filter((inv) => inv.status !== "DELIVERED") : invoices}
+          setInvoices={setInvoices}
+          userRole={userRole}
+        />
       )}
     </DashboardShell>
   );

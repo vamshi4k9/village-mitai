@@ -4,11 +4,15 @@ import { orderBreakdown, formatRs } from "../utils/orderTotals";
 const PAYMENT_LABELS = {
   CASH: "Cash on Delivery",
   UPI: "Paid Online",
+  WALLET: "Paid from Wallet",
 };
+
+// part of the order paid from the wallet or with a money-off referral reward
+const prepaid = (order) => Number(order.wallet_amount || 0) + Number(order.reward_discount || 0);
 
 // cash orders are paid on delivery; a cancelled order was not (or is refunded)
 const totalLabel = (order) => {
-  if (order.status === "CANCELLED") return "Order Total";
+  if (order.status === "CANCELLED" || prepaid(order) > 0) return "Order Total";
   if (order.payment_mode === "CASH" && order.status !== "DELIVERED") return "To Pay on Delivery";
   return "Total Paid";
 };
@@ -100,6 +104,28 @@ export default function OrderPriceSummary({ order, title = "Order Summary" }) {
         <span>{totalLabel(order)}</span>
         <span>{formatRs(b.total)}</span>
       </div>
+
+      {Number(order.reward_discount) > 0 && (
+        <div className="ops-row saving">
+          <span>Referral Reward</span>
+          <span>- {formatRs(order.reward_discount)}</span>
+        </div>
+      )}
+      {Number(order.wallet_amount) > 0 && (
+        <div className="ops-row saving">
+          <span>Paid from Wallet</span>
+          <span>- {formatRs(order.wallet_amount)}</span>
+        </div>
+      )}
+      {prepaid(order) > 0 && Number(order.amount_due) > 0 && order.status !== "CANCELLED" && (
+        <div className="ops-row total">
+          <span>
+            {order.payment_mode === "CASH" && order.status !== "DELIVERED" ? "To Pay on Delivery"
+              : order.payment_mode === "CASH" ? "Paid in Cash" : "Paid Online"}
+          </span>
+          <span>{formatRs(order.amount_due)}</span>
+        </div>
+      )}
 
       {(b.itemDiscount + b.coupon) > 0 && (
         <p className="ops-saved">

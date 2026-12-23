@@ -611,7 +611,7 @@ function Profile() {
                                 </p>
                               </div>
                               <span className="profile-line-total">
-                                {formatRs(Number(item.item_amount) * item.quantity)}
+                                {item.is_reward ? "FREE (reward)" : formatRs(Number(item.item_amount) * item.quantity)}
                               </span>
                             </div>
                           ))

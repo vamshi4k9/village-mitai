@@ -1,0 +1,478 @@
+/* Refer & Earn page, the first sign-in referral prompt, and the wallet and
+   rewards box at checkout. Colours come from the theme in index.css. */
+
+.ref-page {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+  color: var(--brand);
+}
+
+.ref-hero {
+  text-align: center;
+  margin-bottom: 20px;
+}
+
+.ref-hero p {
+  color: var(--brand-soft);
+  margin: 4px auto 0;
+  max-width: 560px;
+}
+
+.ref-campaigns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.ref-campaign {
+  background: linear-gradient(135deg, var(--btn-bg), #8a4a1c);
+  color: #fff;
+  border-radius: 14px;
+  padding: 20px;
+}
+
+.ref-campaign h3 {
+  font-family: var(--font-display);
+  margin: 10px 0 6px;
+  color: #fff;
+}
+
+.ref-badge {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.ref-reward {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0 0 6px;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.ref-desc,
+.ref-scope,
+.ref-campaign .ref-small {
+  color: rgba(255, 255, 255, 0.88);
+  margin: 4px 0 0;
+  font-size: 14px;
+}
+
+.ref-steps {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 24px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.ref-steps li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 14px;
+}
+
+.ref-steps i {
+  font-size: 20px;
+  color: var(--btn-bg);
+}
+
+.ref-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.ref-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+}
+
+.ref-wide {
+  grid-column: 1 / -1;
+}
+
+.ref-center {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.ref-muted {
+  color: var(--muted);
+}
+
+.ref-small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.ref-code-row,
+.ref-link-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.ref-code {
+  flex: 1;
+  font-family: monospace;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  border: 2px dashed var(--btn-bg);
+  border-radius: 8px;
+  padding: 6px 12px;
+  text-align: center;
+}
+
+.ref-link-row input,
+.ref-inline-form input,
+.referral-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 14px;
+  color: var(--brand);
+  background: var(--surface);
+}
+
+.ref-btn {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  background: var(--btn-bg);
+  color: #fff;
+  border: 1px solid var(--btn-bg);
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ref-btn:hover {
+  background: var(--btn-hover);
+}
+
+.ref-btn.secondary {
+  background: var(--surface-2);
+  color: var(--brand);
+  border-color: var(--border);
+}
+
+.ref-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ref-inline-form {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.ref-inline-form label {
+  display: block;
+  font-size: 13px;
+  color: var(--brand-soft);
+  margin-bottom: 6px;
+}
+
+.ref-inline-form > div {
+  display: flex;
+  gap: 8px;
+}
+
+.ref-balance {
+  font-size: 32px;
+  font-weight: 700;
+  margin: 4px 0 0;
+  color: var(--success);
+}
+
+.ref-ok {
+  color: var(--success);
+  font-size: 13px;
+  margin: 6px 0 0;
+}
+
+.referral-error {
+  color: var(--danger);
+  font-size: 13px;
+  margin: 6px 0 0;
+}
+
+.ref-rewards,
+.ref-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.ref-rewards li {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.ref-rewards i {
+  font-size: 24px;
+  color: var(--btn-bg);
+}
+
+.ref-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.ref-list li:last-child,
+.ref-rewards li:last-child {
+  border-bottom: none;
+}
+
+.ref-status {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.ref-status.done,
+.ref-plus {
+  color: var(--success);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ref-minus {
+  color: var(--danger);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* first sign-in prompt */
+.referral-prompt {
+  text-align: center;
+}
+
+.referral-prompt-icon {
+  font-size: 36px;
+  color: var(--btn-bg);
+}
+
+.referral-prompt-text {
+  color: var(--brand-soft);
+  font-size: 14px;
+}
+
+.referral-prompt .referral-input {
+  width: 100%;
+  text-align: center;
+  font-size: 18px;
+  letter-spacing: 1px;
+  margin: 6px 0;
+}
+
+/* checkout: wallet and rewards */
+.co-wallet-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.co-wallet-row:last-child {
+  border-bottom: none;
+}
+
+.co-wallet-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--btn-bg);
+}
+
+.co-wallet-row .co-wallet-text {
+  flex: 1;
+  font-size: 14px;
+}
+
+.co-reward-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 8px;
+  margin: 4px 0 10px 28px;
+}
+
+.co-reward-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 6px;
+  font-size: 12px;
+  text-align: center;
+  cursor: pointer;
+  color: var(--brand);
+}
+
+.co-reward-item img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
+.co-reward-item.selected {
+  border-color: var(--btn-bg);
+  box-shadow: 0 0 0 1px var(--btn-bg);
+  background: var(--surface-2);
+}
+
+/* gift cards page */
+.gc-amounts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gc-amount-btn {
+  flex: 1;
+  min-width: 80px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--brand);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gc-amount-btn.selected {
+  border-color: var(--btn-bg);
+  box-shadow: 0 0 0 1px var(--btn-bg);
+  background: var(--surface);
+}
+
+.gc-buy {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.gc-redeem {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.gc-redeem input {
+  flex: 1 1 140px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 14px;
+  color: var(--brand);
+}
+
+.gc-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.gc-card {
+  background: linear-gradient(135deg, var(--btn-bg), #8a4a1c);
+  color: #fff;
+  border-radius: 14px;
+  padding: 16px;
+  max-width: 420px;
+}
+
+.gc-card.used {
+  opacity: 0.6;
+}
+
+.gc-card-top,
+.gc-card-foot,
+.gc-field {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.gc-brand {
+  font-family: var(--font-display);
+  font-size: 15px;
+}
+
+.gc-amount {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.gc-field {
+  margin-top: 10px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.gc-field span {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.gc-field strong {
+  font-family: monospace;
+  font-size: 17px;
+  letter-spacing: 2px;
+}
+
+.gc-card-foot {
+  margin-top: 10px;
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+.gc-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.gc-actions .ref-btn {
+  flex: 1;
+}

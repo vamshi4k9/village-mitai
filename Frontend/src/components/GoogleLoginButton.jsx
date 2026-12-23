@@ -3,6 +3,7 @@ import axios from 'axios';
 import { useGoogleLogin } from '@react-oauth/google';
 import { API_BASE_URL, SESSION_KEY } from '../constants';
 import { saveSession } from '../utils/auth';
+import { getStoredReferral, clearStoredReferral, askForReferral } from '../utils/referral';
 import '../styles/GoogleLoginButton.css';
 
 // Our own themed button. It opens Google's sign-in pop-up; the backend checks
@@ -22,8 +23,13 @@ const GoogleLoginButton = ({ onLogin, onError, label = 'Continue with Google' })
                 // addresses and orders to the account
                 const res = await axios.post(`${API_BASE_URL}/google-login/`, {
                     access_token: tokenResponse.access_token,
+                    // code from a friend's link; only used on a new account
+                    referral_code: getStoredReferral(),
                 }, SESSION_KEY);
                 saveSession(res.data);
+                clearStoredReferral();
+                // first sign-in with a new account: ask for a referral code
+                if (res.data.is_new_user && res.data.can_enter_referral) askForReferral();
                 setBusy(false);
                 if (onLogin) onLogin(res.data.user);
             } catch (err) {

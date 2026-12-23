@@ -105,3 +105,169 @@ button:hover {
 .arrow-button:hover {
   color: #007bff;
 }
+/* delivery dashboard: on-duty bar, earnings and delivered orders */
+.dlv-earnings {
+  margin-bottom: 18px;
+}
+
+.dlv-duty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 14px;
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.dlv-duty.on {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.dlv-duty span {
+  flex: 1;
+}
+
+.dlv-rate {
+  color: var(--brand-soft);
+  font-size: 14px;
+  margin: 10px 0;
+}
+
+.dlv-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--btn-bg);
+  text-decoration: underline;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.dlv-orders {
+  overflow-x: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.dlv-orders table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.dlv-orders th,
+.dlv-orders td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.dlv-orders th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+/* delivery earnings: period picker, date range, admin person picker */
+.dlv-period {
+  margin-top: 12px;
+}
+
+.dlv-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.dlv-chip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--brand);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.dlv-chip.selected {
+  background: var(--btn-bg);
+  border-color: var(--btn-bg);
+  color: #fff;
+}
+
+.dlv-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.dlv-range label,
+.dlv-person {
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+  color: var(--brand-soft);
+  gap: 4px;
+}
+
+.dlv-range input,
+.dlv-person select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  color: var(--brand);
+  background: var(--surface);
+}
+
+.dlv-period-total {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--success-bg);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 10px;
+  color: var(--brand);
+}
+
+.dlv-period-total > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.dlv-period-total strong {
+  font-size: 22px;
+  color: var(--success);
+}
+
+.dlv-period-label {
+  font-size: 13px;
+  color: var(--brand-soft);
+}
+
+.dlv-admin {
+  margin-bottom: 16px;
+}
+
+.dlv-admin-body {
+  margin-top: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.dlv-person {
+  max-width: 280px;
+  margin-bottom: 12px;
+}

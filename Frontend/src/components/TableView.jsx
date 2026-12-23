@@ -296,6 +296,13 @@ function TableView({ invoices = [], userRole, setInvoices }) {
 
                   <div className="odash-amount">
                     Rs.{parseFloat(invoice.net_amount).toFixed(2)}
+                    {/* part paid from the wallet / rewards: what is left to collect */}
+                    {invoice.payment_mode === "CASH" && Number(invoice.amount_due) < Number(invoice.net_amount) && (
+                      <span className="odash-item-note">Collect {formatRs(invoice.amount_due)}</span>
+                    )}
+                    {invoice.payment_mode === "WALLET" && (
+                      <span className="odash-item-note">Paid from wallet</span>
+                    )}
                   </div>
 
                   <span className={`odash-status ${status.className}`}>
@@ -544,7 +551,7 @@ function TableView({ invoices = [], userRole, setInvoices }) {
                                 )}
                                 <span>{formatRs(selling)}</span>
                                 {free > 0 && (
-                                  <span className="odash-item-note">{free} free (offer)</span>
+                                  <span className="odash-item-note">{t.is_reward ? "Free: referral reward" : `${free} free (offer)`}</span>
                                 )}
                                 {free === 0 && couponShare > 0 && (
                                   <span className="odash-item-note">Coupon - {formatRs(couponShare)}</span>
@@ -617,6 +624,24 @@ function TableView({ invoices = [], userRole, setInvoices }) {
                         <span>Total</span>
                         <span>{formatRs(invoice.net_amount)}</span>
                       </div>
+                      {Number(invoice.reward_discount) > 0 && (
+                        <div className="odash-summary-row">
+                          <span>Referral reward</span>
+                          <span>- {formatRs(invoice.reward_discount)}</span>
+                        </div>
+                      )}
+                      {Number(invoice.wallet_amount) > 0 && (
+                        <div className="odash-summary-row">
+                          <span>Paid from wallet</span>
+                          <span>- {formatRs(invoice.wallet_amount)}</span>
+                        </div>
+                      )}
+                      {(Number(invoice.reward_discount) > 0 || Number(invoice.wallet_amount) > 0) && (
+                        <div className="odash-summary-row total">
+                          <span>{invoice.payment_mode === "CASH" ? "Collect in cash" : "Paid online"}</span>
+                          <span>{formatRs(invoice.amount_due)}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

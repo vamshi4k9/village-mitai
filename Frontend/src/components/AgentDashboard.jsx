@@ -150,6 +150,24 @@ export default function AgentDashboard() {
             </span>
           </div>
 
+          {/* commission by the month the orders were placed (both kinds) */}
+          <div className="dash-stats">
+            {[
+              { key: "commission_current_month", label: "Earned This Month", icon: "bi-calendar-check" },
+              { key: "commission_last_month", label: "Earned Last Month", icon: "bi-calendar-minus" },
+            ].map((stat) => (
+              <div key={stat.key} className="dash-stat">
+                <span className="dash-stat-icon">
+                  <i className={`bi ${stat.icon}`} aria-hidden="true"></i>
+                </span>
+                <div>
+                  <p className="dash-stat-value">{formatStat({ money: true }, stats[stat.key])}</p>
+                  <p className="dash-stat-label">{stat.label}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+
           <div className="dash-stats">
             {STATS.map((stat) => (
               <div key={stat.key} className="dash-stat">

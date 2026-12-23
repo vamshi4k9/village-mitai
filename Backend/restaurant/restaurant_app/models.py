@@ -93,9 +93,50 @@ class UserProfile(models.Model):
     # An admin with none ticked sees every store.
     stores = models.ManyToManyField("StoreLocation", blank=True, related_name="staff")
     picture = models.URLField(max_length=500, blank=True, null=True)
+
+    # customers: their own code to share, and who referred them (if anyone).
+    # The code is made the first time it is needed.
+    referral_code = models.CharField(max_length=12, unique=True, null=True, blank=True)
+    referred_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="referrals"
+    )
+    referred_at = models.DateTimeField(null=True, blank=True)
+
+    # delivery people: what they earn for each order they deliver, either a
+    # flat amount or a % of the order's total. Each order keeps what it paid.
+    DELIVERY_PAY_CHOICES = [
+        ("flat", "Flat amount per order"),
+        ("percent", "% of the order total"),
+    ]
+    delivery_pay_type = models.CharField(max_length=10, choices=DELIVERY_PAY_CHOICES, default="flat")
+    delivery_pay_value = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    # delivery people: where their phone last was, sent from the delivery
+    # dashboard while it is open. New orders go to the nearest one.
+    last_latitude = models.FloatField(null=True, blank=True)
+    last_longitude = models.FloatField(null=True, blank=True)
+    location_updated_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    
+
+    REFERRAL_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I
+
+    def ensure_referral_code(self):
+        """This customer's referral code, made (and saved) on first use."""
+        if self.referral_code:
+            return self.referral_code
+        for _ in range(10):
+            code = "VM" + "".join(secrets.choice(self.REFERRAL_CODE_CHARS) for _ in range(6))
+            if not UserProfile.objects.filter(referral_code=code).exists():
+                self.referral_code = code
+                try:
+                    with transaction.atomic():
+                        self.save(update_fields=["referral_code"])
+                    return code
+                except IntegrityError:
+                    self.referral_code = None
+        raise RuntimeError("Could not make a unique referral code")
+
     def __str__(self):
         return f"{self.user} - {self.role}"
 
@@ -340,7 +381,7 @@ class Coupon(models.Model):
     def allows_payment(self, payment_mode):
         """payment_mode as checkout sends it: "UPI" (online) or "CASH"."""
         if self.payment_mode == "online":
-            return payment_mode in ("UPI", "ONLINE", "CARD")
+            return payment_mode in ("UPI", "ONLINE", "CARD", "WALLET")
         if self.payment_mode == "cod":
             return payment_mode == "CASH"
         return True
@@ -462,6 +503,8 @@ class Invoice(models.Model):
         ('CARD', 'Card'),
         ('UPI', 'UPI'),
         ('ONLINE', 'Online'),
+        # the whole order was paid from the customer's wallet
+        ('WALLET', 'Wallet'),
     ]
 
     STATUS_CHOICES = [
@@ -593,6 +636,22 @@ class Invoice(models.Model):
         related_name="assigned_orders",
         limit_choices_to={"userprofile__role": "delivery"},
     )
+    # what the delivery person earned for this order, worked out when it was
+    # delivered at their pay rate then (flat amount or % of net_amount)
+    delivery_pay = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # delivery person the pay is for: who delivered it, or the assigned
+    # delivery person when an admin closed the order for them
+    delivery_paid_to = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="paid_deliveries"
+    )
+    delivery_pay_type = models.CharField(max_length=10, blank=True, default="")
+    delivery_pay_rate = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    # part of net_amount paid from the customer's wallet (referral money,
+    # gift vouchers). The rest is paid online or in cash.
+    wallet_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    # money-off referral rewards claimed on this order (the WalletEntry rows
+    # are linked through claimed_rewards). Taken off like a payment.
+    reward_discount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     delivered_latitude = models.FloatField(null=True, blank=True)
     delivered_longitude = models.FloatField(null=True, blank=True)
     delivered_location_accuracy = models.FloatField(
@@ -620,9 +679,15 @@ class Invoice(models.Model):
         Razorpay payment id, otherwise there is nothing to refund against."""
         if self.status not in ('ORDERED', 'IN_PROGRESS'):
             return False
-        if self.payment_mode == 'CASH':
+        if self.payment_mode in ('CASH', 'WALLET'):
             return True
         return self.payment_mode == 'UPI' and bool(self.razorpay_payment_id)
+
+    @property
+    def amount_due(self):
+        """What is still to be paid (online or in cash) after the wallet part."""
+        paid = (self.wallet_amount or Decimal("0")) + (self.reward_discount or Decimal("0"))
+        return max((self.net_amount or Decimal("0")) - paid, Decimal("0"))
 
     ORDER_NUMBER_PREFIX = "VM"
 
@@ -640,17 +705,36 @@ class Invoice(models.Model):
     def save(self, *args, **kwargs):
         # stamp the delivery time the first time the order is marked Delivered
         # (from the dashboards, the admin or anywhere else); clear it if the
-        # status is moved back
+        # status is moved back, together with the delivery person's pay
+        newly_delivered = False
         if self.status == "DELIVERED":
             if self.delivered_at is None:
                 self.delivered_at = timezone.now()
+                newly_delivered = True
         else:
             self.delivered_at = None
+            self.delivery_pay = None
+            self.delivery_paid_to = None
         if kwargs.get("update_fields") is not None:
-            kwargs["update_fields"] = set(kwargs["update_fields"]) | {"delivered_at"}
+            kwargs["update_fields"] = set(kwargs["update_fields"]) | {"delivered_at", "delivery_pay", "delivery_paid_to"}
 
         if self.order_number:
-            return super().save(*args, **kwargs)
+            super().save(*args, **kwargs)
+            self._after_save(newly_delivered)
+            return
+        self._save_with_new_number(*args, **kwargs)
+        self._after_save(newly_delivered)
+
+    def _after_save(self, newly_delivered):
+        # delivery pay and the referral reward when the order is delivered;
+        # wallet money and claimed rewards go back when it is cancelled
+        from .utils import rewards
+        if newly_delivered:
+            rewards.on_order_delivered(self)
+        if self.status == "CANCELLED":
+            rewards.on_order_cancelled(self)
+
+    def _save_with_new_number(self, *args, **kwargs):
         # two orders placed at the same moment can pick the same number;
         # the unique constraint stops the second, which then takes the next
         for attempt in range(5):
@@ -685,6 +769,8 @@ class Transaction(models.Model):
                                                 help_text="Units given free by a Buy X Get Y Free coupon.")
     final_amount = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True,
                                        help_text="What was paid for this line: item_amount x quantity - coupon_discount.")
+    # a free pack the customer claimed from their wallet (referral reward)
+    is_reward = models.BooleanField(default=False)
 
     def __str__(self):
         return f"{self.quantity} x {self.item.name} for Invoice #{self.invoice.id}"
@@ -868,13 +954,275 @@ class StoreLocation(models.Model):
         default=True,
         help_text="Inactive stores get no new orders."
     )
+    order_emails = models.TextField(
+        blank=True,
+        default="",
+        help_text="Emails that get this store's new orders, separated by commas. "
+                  "The Notification emails get every store's orders as well."
+    )
 
     class Meta:
         verbose_name = "Store Location"
         verbose_name_plural = "Store Locations"
 
+    def order_email_list(self):
+        return [e.strip() for e in self.order_emails.replace(";", ",").split(",") if e.strip()]
+
     def __str__(self):
         return self.name
+
+
+REWARD_WEIGHT_CHOICES = [
+    ("250", "250 g"),
+    ("500", "500 g"),
+    ("1000", "1 kg"),
+]
+
+
+def format_reward_weight(weight):
+    return dict(REWARD_WEIGHT_CHOICES).get(weight, weight)
+
+
+class ReferralCampaign(models.Model):
+    """A referral offer. When someone a customer referred gets their first
+    order delivered, the customer earns the reward of the campaign running
+    then. The reward is either free sweets (a pack of the chosen weight of
+    any item the campaign allows) or money off items the campaign allows.
+    Leaving both categories and items empty allows every item."""
+    REWARD_CHOICES = [
+        ("product", "Free sweets"),
+        ("money", "Money off"),
+    ]
+    name = models.CharField(max_length=100)
+    description = models.TextField(
+        blank=True, default="",
+        help_text="Shown to customers on the Referral page."
+    )
+    is_active = models.BooleanField(default=True)
+    starts_at = models.DateTimeField(default=timezone.now)
+    ends_at = models.DateTimeField(null=True, blank=True, help_text="Leave empty to run until switched off.")
+    reward_type = models.CharField(max_length=10, choices=REWARD_CHOICES, default="product")
+    reward_amount = models.DecimalField(
+        max_digits=8, decimal_places=2, default=0,
+        help_text="Money off: how much the reward takes off the eligible items."
+    )
+    reward_weight = models.CharField(
+        max_length=10, choices=REWARD_WEIGHT_CHOICES, blank=True, default="500",
+        help_text="Free sweets: how much of the chosen item."
+    )
+    categories = models.ManyToManyField(
+        Category, blank=True, related_name="referral_campaigns",
+        help_text="Items from these categories can be picked (free sweets) or paid for (money off)."
+    )
+    items = models.ManyToManyField(
+        Item, blank=True, related_name="referral_campaigns",
+        help_text="These items too. Leave categories and items empty to allow every item."
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-starts_at", "-id"]
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.reward_type == "money" and not self.reward_amount:
+            raise ValidationError("Enter the amount for a money off reward.")
+        if self.reward_type == "product" and not self.reward_weight:
+            raise ValidationError("Pick the weight for a free sweets reward.")
+        if self.ends_at and self.ends_at <= self.starts_at:
+            raise ValidationError("The end must be after the start.")
+
+    @classmethod
+    def running(cls):
+        """Campaigns live right now, newest first."""
+        now = timezone.now()
+        return cls.objects.filter(is_active=True, starts_at__lte=now).filter(
+            Q(ends_at__isnull=True) | Q(ends_at__gt=now)
+        )
+
+    @classmethod
+    def current(cls):
+        return cls.running().first()
+
+    @property
+    def is_running(self):
+        now = timezone.now()
+        return self.is_active and self.starts_at <= now and (self.ends_at is None or self.ends_at > now)
+
+    def allows_item(self, item):
+        category_ids = set(self.categories.values_list("id", flat=True))
+        item_ids = set(self.items.values_list("id", flat=True))
+        if not category_ids and not item_ids:
+            return True
+        return item.id in item_ids or item.category_id in category_ids
+
+    def eligible_items(self):
+        """Items the reward can be used on, hidden ones left out."""
+        qs = Item.objects.filter(is_hidden=False, category__is_hidden=False)
+        category_ids = list(self.categories.values_list("id", flat=True))
+        item_ids = list(self.items.values_list("id", flat=True))
+        if category_ids or item_ids:
+            qs = qs.filter(Q(category_id__in=category_ids) | Q(id__in=item_ids))
+        return qs
+
+    def scope_text(self):
+        names = [c.name for c in self.categories.all()] + [i.name for i in self.items.all()]
+        return ", ".join(names) if names else "any item"
+
+    def describe(self):
+        if self.reward_type == "product":
+            return f"{format_reward_weight(self.reward_weight)} free from {self.scope_text()}"
+        return f"Rs.{self.reward_amount:.0f} off {self.scope_text()}"
+
+    def __str__(self):
+        return f"{self.name}: {self.describe()}"
+
+
+def generate_voucher_code():
+    chars = UserProfile.REFERRAL_CODE_CHARS
+    return "GV" + "".join(secrets.choice(chars) for _ in range(8))
+
+
+def generate_gift_pin():
+    return f"{secrets.randbelow(1000000):06d}"
+
+
+class GiftVoucher(models.Model):
+    """A gift card: a code and PIN worth an amount, which anyone holding both
+    adds to their wallet once; the money is then spent at checkout.
+    Made by the shop in the admin, or bought online by a customer."""
+    # wrong PINs allowed before the card is locked (the admin can unlock it
+    # by setting failed attempts back to 0)
+    MAX_PIN_ATTEMPTS = 5
+
+    code = models.CharField(
+        max_length=20, unique=True, blank=True,
+        help_text="Leave empty to make one automatically."
+    )
+    pin = models.CharField(
+        max_length=6, blank=True,
+        help_text="6 digit password needed to redeem it. Leave empty to make one automatically."
+    )
+    failed_attempts = models.PositiveSmallIntegerField(
+        default=0, help_text="Wrong PINs tried. The card locks at 5; set back to 0 to unlock."
+    )
+    amount = models.DecimalField(max_digits=8, decimal_places=2, default=500)
+    # bought online: who paid, and the Razorpay payment
+    purchased_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="purchased_gift_cards"
+    )
+    razorpay_order_id = models.CharField(max_length=100, blank=True, null=True)
+    razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True, unique=True)
+    is_active = models.BooleanField(default=True)
+    valid_to = models.DateTimeField(null=True, blank=True, help_text="Leave empty for no expiry.")
+    note = models.CharField(max_length=200, blank=True, default="", help_text="Who it was given to, why...")
+    redeemed_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="redeemed_vouchers"
+    )
+    redeemed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    @property
+    def is_locked(self):
+        return self.failed_attempts >= self.MAX_PIN_ATTEMPTS
+
+    @property
+    def is_expired(self):
+        return bool(self.valid_to and self.valid_to < timezone.now())
+
+    def save(self, *args, **kwargs):
+        if not self.pin:
+            self.pin = generate_gift_pin()
+        self.code = (self.code or "").strip().upper()
+        if not self.code:
+            code = generate_voucher_code()
+            while GiftVoucher.objects.filter(code=code).exists():
+                code = generate_voucher_code()
+            self.code = code
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.code} (Rs.{self.amount})"
+
+
+class WalletEntry(models.Model):
+    """One line of a customer's wallet.
+
+    Money lines (gift vouchers, money spent on an order, money returned from
+    a cancelled order, shop adjustments) add up to the wallet balance, which
+    can be spent on anything: credits are positive, spending negative.
+
+    A referral reward is a line with amount 0: a one-time reward from a
+    campaign, free sweets or money off the items the campaign allows. It is
+    used up when claimed on an order (claimed_invoice)."""
+    KIND_CHOICES = [
+        ("referral", "Referral reward"),
+        ("voucher", "Gift voucher"),
+        ("order", "Spent on an order"),
+        ("refund", "Returned from a cancelled order"),
+        ("adjustment", "Adjustment by the shop"),
+    ]
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="wallet_entries")
+    kind = models.CharField(max_length=12, choices=KIND_CHOICES)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+
+    # referral reward, copied from the campaign when it was earned
+    campaign = models.ForeignKey(
+        "ReferralCampaign", on_delete=models.SET_NULL, null=True, blank=True, related_name="rewards"
+    )
+    reward_type = models.CharField(max_length=10, blank=True, default="",
+                                   choices=[("product", "Free sweets"), ("money", "Money off")])
+    reward_value = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True,
+                                       help_text="Money off: the amount.")
+    reward_weight = models.CharField(max_length=10, choices=REWARD_WEIGHT_CHOICES, blank=True, default="")
+    claimed_invoice = models.ForeignKey(
+        "Invoice", on_delete=models.SET_NULL, null=True, blank=True, related_name="claimed_rewards"
+    )
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    # the referred customer this reward was earned for: unique, so one
+    # referral can never be paid twice
+    referral_for = models.OneToOneField(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="referral_reward_entry"
+    )
+    voucher = models.OneToOneField(
+        GiftVoucher, on_delete=models.SET_NULL, null=True, blank=True, related_name="wallet_entry"
+    )
+    # order it was spent on / returned from / earned through
+    invoice = models.ForeignKey(
+        "Invoice", on_delete=models.SET_NULL, null=True, blank=True, related_name="wallet_entries"
+    )
+    note = models.CharField(max_length=200, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Wallet entry"
+        verbose_name_plural = "Wallet entries"
+
+    @property
+    def is_reward(self):
+        return self.kind == "referral" and bool(self.reward_type)
+
+    def describe(self):
+        if self.is_reward:
+            scope = self.campaign.scope_text() if self.campaign else "any item"
+            if self.reward_type == "product":
+                return f"{format_reward_weight(self.reward_weight)} free from {scope}"
+            return f"Rs.{self.reward_value or 0:.0f} off {scope}"
+        return self.note or self.get_kind_display()
+
+    @classmethod
+    def balance(cls, user):
+        total = cls.objects.filter(user=user).aggregate(total=models.Sum("amount"))["total"]
+        return total or Decimal("0")
+
+    def __str__(self):
+        if self.is_reward:
+            return f"{self.user}: {self.describe()}"
+        return f"{self.user}: {self.amount:+}"
 
 
 class DeliveryCharge(models.Model):
@@ -939,3 +1287,13 @@ class SiteConfig(models.Model):
 
     class Meta:
         db_table = "whatsapp_config"
+
+from django.db.models.signals import post_save  # noqa: E402
+from django.dispatch import receiver  # noqa: E402
+
+
+@receiver(post_save, sender=UserProfile)
+def give_referral_code(sender, instance, created, **kwargs):
+    """Every account gets its own unique referral code when it is made."""
+    if created and not instance.referral_code:
+        instance.ensure_referral_code()
