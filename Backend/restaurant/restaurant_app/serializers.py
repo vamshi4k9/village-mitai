@@ -129,13 +129,23 @@ class UserSerializer(serializers.ModelSerializer):
 
 class RegisterSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(required=True)
+    # optional: code of the customer who referred them
+    referral_code = serializers.CharField(required=False, allow_blank=True, write_only=True)
 
     class Meta:
         model = User
-        fields = ["username", "first_name", "last_name", "email", "password", "phone"]
+        fields = ["username", "first_name", "last_name", "email", "password", "phone", "referral_code"]
         extra_kwargs = {"password": {"write_only": True}}
 
+    def validate_referral_code(self, value):
+        value = (value or "").strip().upper()
+        if value and not UserProfile.objects.filter(referral_code=value).exists():
+            raise serializers.ValidationError("This referral code is not valid")
+        return value
+
     def create(self, validated_data):
+        from .utils import rewards
+        referral_code = validated_data.pop("referral_code", "")
         phone = validated_data.pop("phone")
         password = validated_data.pop("password")
         user = User(**validated_data)
@@ -143,6 +153,8 @@ class RegisterSerializer(serializers.ModelSerializer):
         user.save()
         # public sign-up is always a customer; staff are created in the admin
         UserProfile.objects.create(user=user, role="user", phone=phone)
+        if referral_code:
+            rewards.apply_referral_code(user, referral_code)
         return user
 
 
@@ -176,6 +188,7 @@ class StoreSerializer(serializers.ModelSerializer):
 
 class InvoiceListSerializer(serializers.ModelSerializer):
     can_cancel = serializers.ReadOnlyField()
+    amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     # code saved with the order; older orders only have the coupon link
     coupon_code = serializers.SerializerMethodField()
 
@@ -188,7 +201,8 @@ class InvoiceListSerializer(serializers.ModelSerializer):
         fields = ["id", "order_number", "order_date", "order_type", "payment_mode", "net_amount", "status", "tracking_token",
                   "can_cancel", "refund_status", "refund_amount", "delivery_date", "is_scheduled",
                   "discount", "delivery_charge", "packing_charge", "items_mrp_total",
-                  "item_discount", "items_total", "coupon_code", "coupon_type", "store_name", "delivered_at"]
+                  "item_discount", "items_total", "coupon_code", "coupon_type", "store_name", "delivered_at",
+                  "wallet_amount", "reward_discount", "amount_due"]
 
 
 class ItemDetailSerializer(serializers.ModelSerializer):
@@ -214,11 +228,13 @@ class TransactionDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = Transaction
         fields = ["item", "item_amount", "mrp_price", "quantity", "weight", "discounted",
-                  "coupon_discount", "free_quantity", "final_amount", "store"]
+                  "coupon_discount", "free_quantity", "final_amount", "store", "is_reward"]
 
 
 class InvoiceDetailSerializer(serializers.ModelSerializer):
     can_cancel = serializers.ReadOnlyField()
+    # still to be paid online / collected in cash after the wallet and rewards
+    amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     # code saved with the order; older orders only have the coupon link
     coupon_code = serializers.SerializerMethodField()
 
@@ -276,6 +292,9 @@ class InvoiceDetailSerializer(serializers.ModelSerializer):
             "coupon_type",
             "store",
             "delivery_proof",
+            "wallet_amount",
+            "reward_discount",
+            "amount_due",
         ]
 
 

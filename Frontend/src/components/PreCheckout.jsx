@@ -13,6 +13,7 @@ import GoogleLoginButton from "./GoogleLoginButton";
 import { formatDeliveryDate, relativeDay, datesBetween, dateParts } from "../utils/deliveryDate";
 import { orderStatusUrl } from "../utils/orderNumber";
 import { cartConfig } from "../utils/cartApi";
+import "../styles/Referral.css";
 
 export default function PreCheckout() {
   const { cart, total, totalItems, setCart, triggerToast } = useContext(CartContext);
@@ -193,6 +194,54 @@ export default function PreCheckout() {
   const [loginError, setLoginError] = useState("");
   const [authVersion, setAuthVersion] = useState(0);
 
+  // wallet balance and referral rewards (signed-in customers)
+  const [wallet, setWallet] = useState(null);
+  const [useWallet, setUseWallet] = useState(false);
+  // rewards ticked for this order: { [rewardId]: itemId (free sweets) or true (money off) }
+  const [rewardPicks, setRewardPicks] = useState({});
+  const [voucherCode, setVoucherCode] = useState("");
+  const [voucherPin, setVoucherPin] = useState("");
+  const [voucherMsg, setVoucherMsg] = useState(null);
+
+  const loadWallet = async () => {
+    if (!(await getValidAccessToken())) {
+      setWallet(null);
+      return;
+    }
+    try {
+      const res = await axios.get(`${API_BASE_URL}/wallet/`, SESSION_TOKEN);
+      setWallet(res.data);
+      // rewards used up elsewhere drop out of the picks
+      setRewardPicks((picks) =>
+        Object.fromEntries(Object.entries(picks).filter(([id]) => res.data.rewards.some((r) => String(r.id) === id)))
+      );
+    } catch (err) {
+      setWallet(null);
+    }
+  };
+
+  useEffect(() => {
+    loadWallet();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authVersion]);
+
+  const redeemVoucher = async () => {
+    if (!voucherCode.trim() || !voucherPin.trim()) {
+      setVoucherMsg({ ok: false, text: "Enter the gift card code and PIN" });
+      return;
+    }
+    try {
+      const res = await axios.post(`${API_BASE_URL}/wallet/redeem-voucher/`, { code: voucherCode.trim(), pin: voucherPin.trim() }, SESSION_TOKEN);
+      setVoucherMsg({ ok: true, text: res.data.message });
+      setVoucherCode("");
+      setVoucherPin("");
+      setUseWallet(true);
+      loadWallet();
+    } catch (err) {
+      setVoucherMsg({ ok: false, text: err.response?.data?.error || "Could not add the voucher" });
+    }
+  };
+
   useEffect(() => {
     const fetchAddresses = async () => {
       // also refreshes an expired token so the order gets linked to the account
@@ -258,7 +307,6 @@ export default function PreCheckout() {
         {
           code: coupon,
           cart_items: cartItems,
-          payment_mode: paymentMode === "UPI" ? "UPI" : "CASH",
         },
         SESSION_TOKEN
       );
@@ -268,6 +316,10 @@ export default function PreCheckout() {
       setCouponFreeDelivery(response.data.delivery_rule === "free" || !!response.data.free_delivery);
       setCouponChargeDelivery(response.data.delivery_rule === "charged");
       setCouponPaymentMode(response.data.payment_mode || "any");
+      // an online-only coupon leaves only online payment, a COD-only coupon
+      // only cash on delivery
+      if (response.data.payment_mode === "online") setPaymentMode("UPI");
+      if (response.data.payment_mode === "cod") setPaymentMode("Cash On Delivery");
 
       if (response.data.discounted_items) {
         setCart((prevCart) =>
@@ -327,25 +379,14 @@ export default function PreCheckout() {
     setMessage("Coupon removed.");
   };
 
-  // switching to a payment method the applied coupon does not allow takes
-  // the coupon off and says why
-  useEffect(() => {
-    if (!couponApplied) return;
-    const isOnline = paymentMode === "UPI";
-    if (
-      (couponPaymentMode === "online" && !isOnline) ||
-      (couponPaymentMode === "cod" && isOnline)
-    ) {
-      const code = coupon;
-      removeCoupon();
-      setMessage(
-        couponPaymentMode === "online"
-          ? `${code} is valid only for online payment`
-          : `${code} is valid only for cash on delivery`
-      );
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paymentMode]);
+  // payment methods on offer: the applied coupon can limit them to online
+  // payment only or cash on delivery only (removing the coupon brings both back)
+  const paymentOptions =
+    couponApplied && couponPaymentMode === "online"
+      ? ["UPI"]
+      : couponApplied && couponPaymentMode === "cod"
+        ? ["Cash On Delivery"]
+        : ["UPI", "Cash On Delivery"];
 
   const handleAddAddress = async () => {
     try {
@@ -487,8 +528,22 @@ export default function PreCheckout() {
 
     const token = localStorage.getItem("access_token");
 
+    // a ticked free sweets reward needs its item picked
+    const unpicked = freeRewardPicks.find((r) => rewardPicks[r.id] === true);
+    if (unpicked) {
+      triggerToast(`Pick your free item for "${unpicked.text}"`, 2500);
+      goTo("co-wallet");
+      return;
+    }
+
     const payload = {
-      payment_mode: paymentMode === "UPI" ? "UPI" : "CASH",
+      payment_mode: coveredByWallet ? "WALLET" : paymentMode === "UPI" ? "UPI" : "CASH",
+      // order total; the wallet and money-off rewards are taken off it, the
+      // rest is paid online or in cash
+      wallet_amount: Number(walletUsed.toFixed(2)),
+      reward_claims: Object.entries(rewardPicks).map(([id, pick]) =>
+        pick === true ? { reward_id: Number(id) } : { reward_id: Number(id), item_id: pick }
+      ),
       delivery_time: 1,
       // empty means "fastest"; the server works the date out itself
       delivery_date: selectedDeliveryDate,
@@ -521,7 +576,7 @@ export default function PreCheckout() {
       }),
     };
 
-    if (paymentMode === "Cash On Delivery" || paymentMode === "Take Away") {
+    if (coveredByWallet || paymentMode === "Cash On Delivery" || paymentMode === "Take Away") {
       try {
         const response = await axios.post(
           `${API_BASE_URL}/create-order/`,
@@ -572,7 +627,7 @@ export default function PreCheckout() {
         // return;
         const orderRes = await axios.post(
           `${API_BASE_URL}/create-order-razor/`,
-          { amount: finalPayable },
+          { amount: Number(amountDue.toFixed(2)) },
           { headers: { "Content-Type": "application/json" } }
         );
 
@@ -737,7 +792,30 @@ export default function PreCheckout() {
     deliveryCharge -
     discount;
 
-  const isCod = paymentMode === "Cash On Delivery";
+  // money-off rewards: each up to what the items it allows cost, all of
+  // them together up to what is paid for the items after the coupon
+  const rewards = wallet?.rewards || [];
+  const eligibleTotal = (reward) =>
+    cart.reduce((sum, ci) => {
+      if (!reward.any_item && !reward.item_ids.includes(ci.item.id)) return sum;
+      const { price, discounted } = getPriceByWeight(ci.item, ci.weight);
+      return sum + (discounted && discounted < price ? discounted : price) * ci.quantity;
+    }, 0);
+  const rewardDiscount = Math.min(
+    rewards
+      .filter((r) => r.reward_type === "money" && rewardPicks[r.id])
+      .reduce((sum, r) => sum + Math.min(Number(r.value) || 0, eligibleTotal(r)), 0),
+    Math.max(itemsAfterCoupon, 0)
+  );
+  const freeRewardPicks = rewards.filter((r) => r.reward_type === "product" && rewardPicks[r.id]);
+  const walletBalance = Number(wallet?.balance) || 0;
+  const walletUsed = useWallet ? Math.min(walletBalance, Math.max(finalPayable - rewardDiscount, 0)) : 0;
+  // still to pay online or in cash; 0 when the wallet and rewards cover it all
+  const amountDue = Math.max(finalPayable - rewardDiscount - walletUsed, 0);
+  // under Rs.1 left counts as covered: online payment can't take less
+  const coveredByWallet = (walletUsed > 0 || rewardDiscount > 0) && amountDue < 1;
+
+  const isCod = paymentMode === "Cash On Delivery" || coveredByWallet;
 
   // colour of the note in the coupon box: green when applied, plain for
   // "Coupon removed.", red for anything that went wrong
@@ -1212,16 +1290,147 @@ export default function PreCheckout() {
                 <span>Total</span>
                 <span>Rs.{Number(finalPayable).toFixed(2)}</span>
               </div>
+
+              {freeRewardPicks.length > 0 && (
+                <div className="co-summary-row saving">
+                  <span>Free reward items ({freeRewardPicks.length})</span>
+                  <span>FREE</span>
+                </div>
+              )}
+              {rewardDiscount > 0 && (
+                <div className="co-summary-row saving">
+                  <span>Referral Reward</span>
+                  <span>- Rs.{rewardDiscount.toFixed(2)}</span>
+                </div>
+              )}
+              {walletUsed > 0 && (
+                <div className="co-summary-row saving">
+                  <span>Paid from Wallet</span>
+                  <span>- Rs.{walletUsed.toFixed(2)}</span>
+                </div>
+              )}
+              {(rewardDiscount > 0 || walletUsed > 0) && (
+                <div className="co-summary-row total">
+                  <span>To Pay</span>
+                  <span>Rs.{amountDue.toFixed(2)}</span>
+                </div>
+              )}
             </div>
 
           </div>
 
+          {wallet && (
+            <div className="co-card">
+              <div className="co-card-head">
+                <h3 className="section-title" id="co-wallet">Wallet & Rewards</h3>
+                <Link to="/referral" className="co-chip">Refer & Earn</Link>
+              </div>
+
+              <label className="co-wallet-row">
+                <input
+                  type="checkbox"
+                  checked={useWallet}
+                  disabled={walletBalance <= 0}
+                  onChange={(e) => setUseWallet(e.target.checked)}
+                />
+                <span className="co-wallet-text">
+                  Use wallet balance
+                  <span className="ref-small">Available: Rs.{walletBalance.toFixed(2)}</span>
+                </span>
+                {walletUsed > 0 && <strong>- Rs.{walletUsed.toFixed(2)}</strong>}
+              </label>
+
+              {rewards.map((r) => {
+                const picked = rewardPicks[r.id];
+                const usable = r.reward_type === "product" ? r.items.length > 0 : eligibleTotal(r) > 0;
+                return (
+                  <div key={r.id}>
+                    <label className="co-wallet-row">
+                      <input
+                        type="checkbox"
+                        checked={!!picked}
+                        disabled={!usable}
+                        onChange={(e) =>
+                          setRewardPicks((prev) => {
+                            const next = { ...prev };
+                            if (e.target.checked) next[r.id] = true;
+                            else delete next[r.id];
+                            return next;
+                          })
+                        }
+                      />
+                      <span className="co-wallet-text">
+                        {r.text}
+                        <span className="ref-small">
+                          {usable
+                            ? r.reward_type === "product" ? "Referral reward: pick your free item" : "Referral reward"
+                            : r.reward_type === "product" ? "No item available for this reward right now"
+                              : "Add an eligible item to your cart to use this"}
+                        </span>
+                      </span>
+                    </label>
+                    {picked && r.reward_type === "product" && (
+                      <div className="co-reward-items" role="radiogroup" aria-label="Pick your free item">
+                        {r.items.map((it) => (
+                          <button
+                            key={it.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={picked === it.id}
+                            className={`co-reward-item ${picked === it.id ? "selected" : ""}`}
+                            onClick={() => setRewardPicks((prev) => ({ ...prev, [r.id]: it.id }))}
+                          >
+                            {it.image && <img src={it.image} alt="" />}
+                            <div>{it.name}</div>
+                            <div className="co-price-old">Rs.{Number(it.value).toFixed(0)}</div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="ref-inline-form">
+                <label htmlFor="co-voucher">Have a gift card?</label>
+                <div>
+                  <input
+                    id="co-voucher"
+                    value={voucherCode}
+                    placeholder="Gift card code"
+                    onChange={(e) => {
+                      setVoucherCode(e.target.value.toUpperCase());
+                      setVoucherMsg(null);
+                    }}
+                  />
+                  <input
+                    value={voucherPin}
+                    placeholder="PIN"
+                    aria-label="Gift card PIN"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    autoComplete="off"
+                    style={{ maxWidth: 90 }}
+                    onChange={(e) => {
+                      setVoucherPin(e.target.value.replace(/\D/g, ""));
+                      setVoucherMsg(null);
+                    }}
+                  />
+                  <button type="button" className="co-btn small" onClick={redeemVoucher}>Add</button>
+                </div>
+                {voucherMsg && <p className={voucherMsg.ok ? "ref-ok" : "referral-error"}>{voucherMsg.text}</p>}
+              </div>
+            </div>
+          )}
+
+          {!coveredByWallet && (
           <div className="co-card">
             <div className="co-card-head">
               <h3 className="section-title" id="co-payment">Payment Method</h3>
             </div>
             <div className="payment-options">
-              {["UPI", "Cash On Delivery"].map((mode) => (
+              {paymentOptions.map((mode) => (
                 <label
                   key={mode}
                   className={`payment-option ${paymentMode === mode ? "selected" : ""}`}
@@ -1239,10 +1448,17 @@ export default function PreCheckout() {
                 </label>
               ))}
             </div>
+            {couponApplied && couponPaymentMode !== "any" && (
+              <p className="co-hint">
+                Coupon {coupon} works with {couponPaymentMode === "online" ? "online payment" : "cash on delivery"} only.
+                Remove it to see every payment method.
+              </p>
+            )}
           </div>
+          )}
 
           <button className="co-btn pay" onClick={handlePayment} disabled={notDeliverable || belowMinOrder}>
-            {isCod ? "Place Order" : "Pay"} Rs.{Number(finalPayable).toFixed(2)}
+            {isCod ? "Place Order" : "Pay"} Rs.{amountDue.toFixed(2)}
           </button>
         </div>
       </div>

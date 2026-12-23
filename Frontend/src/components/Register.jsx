@@ -4,6 +4,7 @@ import axios from "axios";
 import { API_BASE_URL } from "../constants";
 import PaymentResultModal from "./PaymentResultModal";
 import "../styles/FormPage.css";
+import { getStoredReferral, clearStoredReferral } from "../utils/referral";
 
 const Register = () => {
   const [form, setForm] = useState({
@@ -14,6 +15,8 @@ const Register = () => {
     email: "",
     phone: "",
     password: "",
+    // optional; filled in when they came from a friend's referral link
+    referral_code: getStoredReferral(),
   });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -42,9 +45,10 @@ const Register = () => {
     setLoading(true);
     try {
       await axios.post(`${API_BASE_URL}/register/`, form);
+      clearStoredReferral();
       setShowSuccess(true);
     } catch (err) {
-      setError("Registration failed");
+      setError(err.response?.data?.referral_code?.[0] || "Registration failed");
     }
     setLoading(false);
   };
@@ -155,6 +159,20 @@ const Register = () => {
             value={form.password}
             onChange={handleChange}
             autoComplete="new-password"
+          />
+        </div>
+
+        <div className="fp-field">
+          <label htmlFor="register-referral" className="fp-label">Referral Code (optional)</label>
+          <input
+            id="register-referral"
+            type="text"
+            name="referral_code"
+            className="fp-input"
+            placeholder="Friend's referral code"
+            value={form.referral_code}
+            onChange={(e) => setForm({ ...form, referral_code: e.target.value.toUpperCase() })}
+            autoComplete="off"
           />
         </div>
 

@@ -291,7 +291,7 @@ export default function OrderStatus() {
                     </div>
 
                     <div className="item-price">
-                      Rs.{(parseFloat(t.item_amount) * t.quantity).toFixed(2)}
+                      {t.is_reward ? "FREE (referral reward)" : `Rs.${(parseFloat(t.item_amount) * t.quantity).toFixed(2)}`}
                     </div>
                   </div>
 

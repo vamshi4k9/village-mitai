@@ -1,9 +1,9 @@
 import hashlib
 import hmac
-from datetime import date
+from datetime import date, timedelta
 from threading import Thread
 from django.shortcuts import get_object_or_404
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils.crypto import constant_time_compare
 import razorpay
 from rest_framework.response import Response
@@ -50,7 +50,9 @@ from google.oauth2 import id_token as google_id_token
 from google.auth.transport import requests as google_requests
 from rest_framework.decorators import api_view, permission_classes, authentication_classes
 from django.contrib.auth import authenticate
-from .models import UserProfile, PIECE, StoreLocation, DeliveryPhoto
+from .models import UserProfile, PIECE, StoreLocation, DeliveryPhoto, WalletEntry, ReferralCampaign, GiftVoucher
+from .utils import rewards
+from django.utils import timezone
 from .serializers import UserSerializer
 
 
@@ -119,9 +121,10 @@ def staff_can_see_invoice(user, invoice):
     scope = staff_store_scope(user)
     if scope is None:
         return False
-    # a delivery person sees only the orders given to them
+    # a delivery person sees only the orders given to them, and only until
+    # they are delivered: then the customer's details leave their dashboard
     if staff_role(user) == "delivery":
-        return invoice.assigned_to_id == user.id
+        return invoice.assigned_to_id == user.id and invoice.status != "DELIVERED"
     return scope == ALL_STORES or invoice.store_id in scope
 
 
@@ -134,13 +137,15 @@ def delivery_staff(store_id=None):
 
 
 def auto_assign_delivery(invoice):
-    """Give a new order to its store's delivery person when the store has
-    exactly one; with more, an admin picks one on the dashboard."""
+    """Give a new order to a delivery person of its store: the only one, or
+    else the one on duty (their dashboard is sharing their location) who is
+    nearest the store. With nobody on duty an admin picks one."""
     if invoice.assigned_to_id or not invoice.store_id:
         return
-    people = list(delivery_staff(invoice.store_id)[:2])
-    if len(people) == 1:
-        invoice.assigned_to = people[0]
+    people = list(delivery_staff(invoice.store_id))
+    person = people[0] if len(people) == 1 else rewards.nearest_on_duty(people, invoice.store)
+    if person is not None:
+        invoice.assigned_to = person
         invoice.save(update_fields=["assigned_to"])
 
 
@@ -574,6 +579,7 @@ class GoogleLoginView(APIView):
         google_id = google_user.get("sub")
         profile = UserProfile.objects.filter(google_id=google_id).select_related("user").first()
         user = profile.user if profile else User.objects.filter(email__iexact=email).first()
+        is_new_user = user is None
         if user is None:
             user = User(
                 username=email,
@@ -587,6 +593,15 @@ class GoogleLoginView(APIView):
         profile.google_id = google_id
         profile.picture = google_user.get("picture")
         profile.save()
+
+        # a code from a referral link, sent with the first sign-in; a bad
+        # code never stops the sign-in (the customer is asked again after)
+        referral_message = ""
+        if request.data.get("referral_code") and rewards.can_enter_referral(user):
+            try:
+                rewards.apply_referral_code(user, request.data.get("referral_code"))
+            except rewards.RewardError as e:
+                referral_message = str(e)
 
         # Addresses and orders made as a guest in this browser now belong to the account
         session_key = request.headers.get("x-session-key")
@@ -607,6 +622,10 @@ class GoogleLoginView(APIView):
                 "phone": profile.phone,
                 "picture": profile.picture,
             },
+            # first sign-in: the site asks for a referral code
+            "is_new_user": is_new_user,
+            "can_enter_referral": rewards.can_enter_referral(user),
+            "referral_message": referral_message,
         }, status=status.HTTP_200_OK)
 
 
@@ -622,6 +641,7 @@ class ProfileView(APIView):
             "email": user.email,
             "phone": profile.phone,
             "picture": profile.picture,
+            "referral_code": profile.ensure_referral_code(),
             "addresses": AddressSerializer(user.addresses.all(), many=True).data,
         }
 
@@ -896,6 +916,54 @@ class CreateOrderView(APIView):
         items_mrp_total = sum((line["original_price"] for line in order_lines), Decimal("0"))
         items_total = sum((line["price"] for line in order_lines), Decimal("0"))
 
+        # referral rewards and wallet money (signed-in customers only).
+        # net_amount is the order total; the wallet and money-off rewards are
+        # taken off it like payments, and the rest is paid online or in cash.
+        # Online orders are created after payment, so a problem there is
+        # logged and the order placed without it, not refused.
+        reward_claims = data.get("reward_claims") or []
+        try:
+            wallet_requested = max(Decimal(str(data.get("wallet_amount") or 0)), Decimal("0")).quantize(Decimal("0.01"))
+        except (ArithmeticError, ValueError):
+            wallet_requested = Decimal("0")
+        free_lines = []         # (entry, item, weight, mrp)
+        money_rewards = []      # (entry, value)
+        reward_discount = Decimal("0")
+        if (reward_claims or wallet_requested) and not request.user.is_authenticated:
+            reward_claims, wallet_requested = [], Decimal("0")
+        try:
+            if reward_claims:
+                ids = [c.get("reward_id") for c in reward_claims if isinstance(c, dict)]
+                entries = {e.id: e for e in rewards.available_rewards(request.user).filter(id__in=ids)}
+                for claim in reward_claims:
+                    entry = entries.get(claim.get("reward_id")) if isinstance(claim, dict) else None
+                    if entry is None:
+                        raise rewards.RewardError("A reward you picked is no longer available")
+                    if entry.reward_type == "product":
+                        item, weight, mrp = rewards.reward_line(entry, claim.get("item_id"))
+                        free_lines.append((entry, item, weight, mrp))
+                    else:
+                        value = rewards.money_reward_value(entry, order_lines)
+                        money_rewards.append((entry, value))
+                reward_discount = sum((v for _, v in money_rewards), Decimal("0"))
+                reward_discount = min(reward_discount, max(items_total - discount, Decimal("0")))
+            if wallet_requested:
+                balance = WalletEntry.balance(request.user)
+                if wallet_requested > balance:
+                    raise rewards.RewardError(f"Your wallet has only Rs.{balance}")
+                if wallet_requested > max(net_amount - reward_discount, Decimal("0")):
+                    raise rewards.RewardError("Wallet amount is more than the order total")
+        except rewards.RewardError as e:
+            if not razorpay_payment_id:
+                return Response({"error": str(e), "message": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            print(f"Paid order {razorpay_payment_id}: rewards/wallet skipped: {e}")
+            free_lines, money_rewards, reward_discount, wallet_requested = [], [], Decimal("0"), Decimal("0")
+
+        # under Rs.1 left counts as covered (online payment can't take less)
+        if payment_mode == "WALLET" and net_amount - reward_discount - wallet_requested >= Decimal("1"):
+            msg = "Your wallet and rewards don't cover this order. Please pick a payment method."
+            return Response({"error": msg, "message": msg}, status=status.HTTP_400_BAD_REQUEST)
+
         # agent commission: the coupon's agent, at their current rate, on what
         # is paid for the items (no delivery or packing)
         agent = coupon.agent if coupon and coupon.agent_id else None
@@ -972,6 +1040,36 @@ class CreateOrderView(APIView):
                 final_amount=max(line["price"] - line_coupon[index], Decimal("0")),
             )
             created_transactions.append(txn)
+
+        if free_lines or money_rewards or wallet_requested:
+            now = timezone.now()
+            with transaction.atomic():
+                rewards.lock_wallet(request.user)
+                for entry, item, weight, mrp in free_lines:
+                    created_transactions.append(Transaction.objects.create(
+                        user=request.user, session_key=session_key, item=item, invoice=invoice,
+                        store_id=invoice.store_id, item_amount=Decimal("0"), mrp_price=mrp,
+                        quantity=1, weight=weight, discounted=Decimal("0"), coupon_discount=Decimal("0"),
+                        free_quantity=1, final_amount=Decimal("0"), is_reward=True,
+                    ))
+                claimed_ids = [e.id for e, *_ in free_lines] + [e.id for e, _ in money_rewards]
+                # only rewards still unclaimed are taken; a parallel order
+                # that claimed one first keeps it
+                taken = WalletEntry.objects.filter(
+                    id__in=claimed_ids, claimed_invoice__isnull=True
+                ).update(claimed_invoice=invoice, claimed_at=now)
+                if taken != len(claimed_ids):
+                    print(f"Order {invoice.order_number}: {len(claimed_ids) - taken} reward(s) already claimed elsewhere")
+                # the balance is checked again under the lock; never spend more than is there
+                wallet_used = min(wallet_requested, max(WalletEntry.balance(request.user), Decimal("0")))
+                if wallet_used > 0:
+                    WalletEntry.objects.create(
+                        user=request.user, kind="order", amount=-wallet_used, invoice=invoice,
+                        note=f"Spent on order {invoice.order_number}",
+                    )
+                invoice.wallet_amount = wallet_used
+                invoice.reward_discount = reward_discount
+                invoice.save(update_fields=["wallet_amount", "reward_discount"])
 
         try:
             if True:
@@ -1076,6 +1174,15 @@ class InvoiceDetailView(APIView):
         # closing an order goes through DeliverOrderView, with a photo
         if new_status == "DELIVERED" and invoice.status != "DELIVERED":
             return Response({"error": "Upload a delivery photo to mark this order delivered"},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        # a cancelled order's wallet money and rewards went back to the
+        # customer; reopening it would let them keep both
+        if (invoice.status == "CANCELLED" and new_status != "CANCELLED"
+                and (invoice.wallet_amount or invoice.reward_discount
+                     or invoice.transactions.filter(is_reward=True).exists())):
+            return Response({"error": "This order was paid with wallet money or rewards that were returned "
+                                      "when it was cancelled, so it can't be reopened. Ask the customer to order again."},
                             status=status.HTTP_400_BAD_REQUEST)
 
         invoice.status = new_status
@@ -1221,8 +1328,9 @@ def get_all_transactions_and_invoices(request):
                 .prefetch_related('transactions', 'transactions__item', 'delivery_photos')
                 .order_by("-order_date"))
     if staff_role(request.user) == "delivery":
-        # only the orders given to this delivery person
-        invoices = invoices.filter(assigned_to=request.user)
+        # only the orders given to this delivery person, until delivered:
+        # their earnings page keeps the count and pay, without customer details
+        invoices = invoices.filter(assigned_to=request.user).exclude(status="DELIVERED")
     elif scope != ALL_STORES:
         invoices = invoices.filter(store_id__in=scope)
     serializer = StaffInvoiceSerializer(invoices, many=True, context={"proof_request": request})
@@ -1325,7 +1433,11 @@ client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_S
 def create_order(request):
     if request.method == "POST":
         data = json.loads(request.body)
-        amount = int(data.get("amount", 0)) * 100  # convert to paise
+        # in paise, to the paisa (int() of rupees would drop the paise)
+        try:
+            amount = int((Decimal(str(data.get("amount", 0))) * 100).quantize(Decimal("1")))
+        except (ArithmeticError, ValueError):
+            return JsonResponse({"error": "Invalid amount"}, status=400)
 
         order = client.order.create({
             "amount": amount,
@@ -1749,6 +1861,22 @@ def agent_dashboard(request):
     )
     coupon_commission = totals["commission"] or Decimal("0")
     registration_commission = reg_totals["commission"] or Decimal("0")
+
+    # commission by the month the order was placed (both kinds together)
+    this_month, last_month = rewards.month_bounds()
+
+    def commission_between(start, end=None):
+        def window(qs):
+            qs = qs.filter(order_date__gte=start)
+            return qs.filter(order_date__lt=end) if end else qs
+        coupon = window(earning_orders).aggregate(v=Sum("agent_commission"))["v"] or Decimal("0")
+        registration = window(reg_earning).aggregate(v=Sum("registration_commission"))["v"] or Decimal("0")
+        return coupon + registration
+
+    stats.update({
+        "commission_current_month": commission_between(this_month),
+        "commission_last_month": commission_between(last_month, this_month),
+    })
     stats.update({
         "coupon_orders": earning_orders.count(),
         "coupon_sales": totals["sales"] or Decimal("0"),
@@ -2353,7 +2481,7 @@ def cancel_order(request, invoice_id):
                     Decimal(refund["amount"]) / 100 if refund.get("amount") is not None else invoice.net_amount
                 )
 
-        elif invoice.payment_mode != "CASH":
+        elif invoice.payment_mode not in ("CASH", "WALLET"):
             return Response(
                 {"error": "This order cannot be cancelled here. Please contact us to cancel it."},
                 status=400
@@ -2369,3 +2497,376 @@ def cancel_order(request, invoice_id):
         "refund_status": invoice.refund_status,
         "refund_amount": invoice.refund_amount,
     })
+
+
+# ---- referrals, wallet and gift vouchers -----------------------------------
+
+def campaign_data(campaign, request=None):
+    data = {
+        "id": campaign.id,
+        "name": campaign.name,
+        "description": campaign.description,
+        "reward_type": campaign.reward_type,
+        "reward_amount": campaign.reward_amount if campaign.reward_type == "money" else None,
+        "reward_weight": campaign.reward_weight if campaign.reward_type == "product" else None,
+        "reward_text": campaign.describe(),
+        "categories": [c.name for c in campaign.categories.all()],
+        "items": [i.name for i in campaign.items.all()],
+        "starts_at": campaign.starts_at,
+        "ends_at": campaign.ends_at,
+    }
+    return data
+
+
+def reward_item_data(item, weight, request):
+    mrp, _ = unit_prices(item, weight)
+    image = None
+    if item.image:
+        image = request.build_absolute_uri(item.image.url) if request else item.image.url
+    return {"id": item.id, "name": item.name, "image": image, "value": mrp}
+
+
+def reward_data(entry, request):
+    data = {
+        "id": entry.id,
+        "reward_type": entry.reward_type,
+        "text": entry.describe(),
+        "value": entry.reward_value,
+        "weight": entry.reward_weight,
+        "campaign": entry.campaign.name if entry.campaign else "",
+        "earned_at": entry.created_at,
+        "note": entry.note,
+    }
+    if entry.reward_type == "product":
+        items = entry.campaign.eligible_items() if entry.campaign else Item.objects.filter(is_hidden=False)
+        data["items"] = [
+            reward_item_data(item, entry.reward_weight, request)
+            for item in items.filter(available=True).order_by("name")
+            if unit_prices(item, entry.reward_weight)[0]
+        ]
+    else:
+        # money off: the items it can be spent on (empty list = any item)
+        campaign = entry.campaign
+        data["item_ids"] = (
+            list(campaign.eligible_items().values_list("id", flat=True))
+            if campaign and (campaign.categories.exists() or campaign.items.exists()) else []
+        )
+        data["any_item"] = not data["item_ids"]
+    return data
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def referral_campaigns(request):
+    """Referral offers running now, for the Referral page."""
+    return Response([campaign_data(c, request) for c in ReferralCampaign.running().prefetch_related("categories", "items")])
+
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def wallet_view(request):
+    """The customer's wallet: balance, rewards to claim, referral code and
+    the friends they referred, and the wallet history."""
+    user = request.user
+    profile, _ = UserProfile.objects.get_or_create(user=user, defaults={"role": "user"})
+    referred = (UserProfile.objects.filter(referred_by=user).select_related("user")
+                .order_by("-referred_at"))
+    rewarded_ids = set(WalletEntry.objects.filter(user=user, kind="referral")
+                       .values_list("referral_for_id", flat=True))
+    history = WalletEntry.objects.filter(user=user).select_related("campaign", "claimed_invoice")[:50]
+    return Response({
+        "balance": WalletEntry.balance(user),
+        "referral_code": profile.ensure_referral_code(),
+        "can_enter_referral": rewards.can_enter_referral(user),
+        "referred_by": (profile.referred_by.get_full_name() or "A friend") if profile.referred_by else None,
+        "rewards": [reward_data(e, request) for e in rewards.available_rewards(user)],
+        "referrals": [
+            {
+                "name": p.user.first_name or "Friend",
+                "joined_at": p.referred_at,
+                "rewarded": p.user_id in rewarded_ids,
+            }
+            for p in referred
+        ],
+        "history": [
+            {
+                "id": e.id,
+                "kind": e.kind,
+                "kind_label": e.get_kind_display(),
+                "amount": e.amount,
+                "text": e.describe(),
+                "is_reward": e.is_reward,
+                "claimed_on": e.claimed_invoice.order_number if e.claimed_invoice else None,
+                "created_at": e.created_at,
+            }
+            for e in history
+        ],
+        "campaign": campaign_data(c) if (c := ReferralCampaign.current()) else None,
+    })
+
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def redeem_voucher_view(request):
+    try:
+        entry = rewards.redeem_voucher(request.user, request.data.get("code"), request.data.get("pin"))
+    except rewards.RewardError as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+    return Response({
+        "message": f"Rs.{entry.amount:.0f} added to your wallet",
+        "amount": entry.amount,
+        "balance": WalletEntry.balance(request.user),
+    })
+
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def apply_referral_view(request):
+    try:
+        referrer = rewards.apply_referral_code(request.user, request.data.get("code"))
+    except rewards.RewardError as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+    name = referrer.user.first_name or "your friend"
+    return Response({"message": f"Referral code added. Thanks for joining through {name}!"})
+
+
+# ---- delivery people: location and earnings ----------------------------------
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def delivery_location_view(request):
+    """The delivery dashboard sends the phone's location every minute while
+    it is open; new orders go to the nearest delivery person on duty."""
+    if staff_role(request.user) != "delivery":
+        return Response({"error": "Delivery login required"}, status=status.HTTP_403_FORBIDDEN)
+    latitude = read_coordinate(request.data.get("latitude"), 90)
+    longitude = read_coordinate(request.data.get("longitude"), 180)
+    if latitude is None or longitude is None:
+        return Response({"error": "A valid location is required"}, status=status.HTTP_400_BAD_REQUEST)
+    UserProfile.objects.filter(user=request.user).update(
+        last_latitude=latitude, last_longitude=longitude, location_updated_at=timezone.now()
+    )
+    return Response({"ok": True})
+
+
+def parse_day(value):
+    try:
+        return date.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+
+
+@api_view(["GET"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def delivery_earnings_view(request):
+    """What a delivery person earned: in all, this and last month, this and
+    last week, and for a chosen period (?from=YYYY-MM-DD&to=YYYY-MM-DD, both
+    days included) with a day by day breakdown and the orders delivered in it
+    (no customer details). Delivery people see their own; admins pass
+    ?delivery_user_id=."""
+    from datetime import datetime
+    from django.db.models.functions import TruncDate
+
+    role = staff_role(request.user)
+    if role == "delivery":
+        person = request.user
+    elif role == "admin":
+        person = User.objects.filter(id=request.GET.get("delivery_user_id"), userprofile__role="delivery").first()
+        if person is None:
+            return Response({"error": "Delivery person not found"}, status=status.HTTP_404_NOT_FOUND)
+    else:
+        return Response({"error": "Delivery login required"}, status=status.HTTP_403_FORBIDDEN)
+
+    day_from = parse_day(request.GET.get("from"))
+    day_to = parse_day(request.GET.get("to"))
+    if (request.GET.get("from") and day_from is None) or (request.GET.get("to") and day_to is None):
+        return Response({"error": "Dates must look like 2026-12-31"}, status=status.HTTP_400_BAD_REQUEST)
+    if day_from and day_to and day_from > day_to:
+        return Response({"error": "The start date must be on or before the end date"}, status=status.HTTP_400_BAD_REQUEST)
+
+    profile = UserProfile.objects.filter(user=person).first()
+    delivered = Invoice.objects.filter(status="DELIVERED", delivery_paid_to=person)
+    this_month, last_month = rewards.month_bounds()
+    this_week, last_week = rewards.week_bounds()
+
+    def totals(qs):
+        agg = qs.aggregate(pay=Sum("delivery_pay"), orders=Count("id"))
+        return {"earnings": agg["pay"] or Decimal("0"), "orders": agg["orders"]}
+
+    period = delivered
+    if day_from:
+        period = period.filter(delivered_at__gte=datetime.combine(day_from, datetime.min.time()))
+    if day_to:
+        period = period.filter(delivered_at__lt=datetime.combine(day_to + timedelta(days=1), datetime.min.time()))
+    has_period = bool(day_from or day_to)
+
+    daily = [
+        {"date": row["day"], "orders": row["orders"], "earnings": row["pay"] or Decimal("0")}
+        for row in period.annotate(day=TruncDate("delivered_at")).values("day")
+        .annotate(orders=Count("id"), pay=Sum("delivery_pay")).order_by("-day")
+    ] if has_period else []
+
+    open_orders = Invoice.objects.filter(assigned_to=person).exclude(status__in=["DELIVERED", "CANCELLED"]).count()
+    recent = period.select_related("store").order_by("-delivered_at", "-id")[:500 if has_period else 100]
+    return Response({
+        "person": {"id": person.id, "name": person.get_full_name() or person.username},
+        "pay_type": profile.delivery_pay_type if profile else "flat",
+        "pay_value": profile.delivery_pay_value if profile else Decimal("0"),
+        "total": totals(delivered),
+        "current_month": totals(delivered.filter(delivered_at__gte=this_month)),
+        "last_month": totals(delivered.filter(delivered_at__gte=last_month, delivered_at__lt=this_month)),
+        "current_week": totals(delivered.filter(delivered_at__gte=this_week)),
+        "last_week": totals(delivered.filter(delivered_at__gte=last_week, delivered_at__lt=this_week)),
+        "period": {
+            "from": day_from, "to": day_to, **totals(period),
+        } if has_period else None,
+        "daily": daily,
+        "open_orders": open_orders,
+        "location_updated_at": profile.location_updated_at if profile else None,
+        "orders": [
+            {
+                "order_number": inv.order_number,
+                "delivered_at": inv.delivered_at,
+                "store": inv.store.name if inv.store else "",
+                "order_total": inv.net_amount,
+                "pay": inv.delivery_pay or Decimal("0"),
+            }
+            for inv in recent
+        ],
+    })
+
+
+# ---- gift cards bought online ---------------------------------------------
+# A signed-in customer picks an amount and pays with Razorpay; once the
+# payment is checked a gift card (code + PIN, with an expiry) is made for
+# them to give to anyone, or to add to their own wallet.
+
+GIFT_CARD_AMOUNTS = getattr(settings, "GIFT_CARD_AMOUNTS", [500, 1000, 2000])
+GIFT_CARD_MIN = Decimal(str(getattr(settings, "GIFT_CARD_MIN", 100)))
+GIFT_CARD_MAX = Decimal(str(getattr(settings, "GIFT_CARD_MAX", 10000)))
+GIFT_CARD_VALID_DAYS = getattr(settings, "GIFT_CARD_VALID_DAYS", 365)
+GIFT_CARD_PURPOSE = "gift_card"
+
+
+def gift_card_data(card, viewer):
+    data = {
+        "code": card.code,
+        "amount": card.amount,
+        "valid_to": card.valid_to,
+        "created_at": card.created_at,
+        "status": ("redeemed" if card.redeemed_by_id else "expired" if card.is_expired
+                   else "locked" if card.is_locked else "active"),
+        "redeemed_by_me": card.redeemed_by_id == viewer.id,
+        "redeemed_at": card.redeemed_at,
+    }
+    # the PIN is only shown to the person who paid for the card
+    if card.purchased_by_id == viewer.id:
+        data["pin"] = card.pin
+    return data
+
+
+@api_view(["GET"])
+@authentication_classes([LenientJWTAuthentication])
+@permission_classes([AllowAny])
+def gift_cards_view(request):
+    """Amounts on offer, and the gift cards the signed-in customer bought."""
+    cards = []
+    if request.user.is_authenticated:
+        cards = [gift_card_data(c, request.user)
+                 for c in GiftVoucher.objects.filter(purchased_by=request.user).order_by("-created_at")]
+    return Response({
+        "amounts": GIFT_CARD_AMOUNTS,
+        "min_amount": GIFT_CARD_MIN,
+        "max_amount": GIFT_CARD_MAX,
+        "valid_days": GIFT_CARD_VALID_DAYS,
+        "cards": cards,
+    })
+
+
+def gift_card_amount(value):
+    try:
+        amount = Decimal(str(value)).quantize(Decimal("1"))
+    except (ArithmeticError, ValueError):
+        return None
+    return amount if GIFT_CARD_MIN <= amount <= GIFT_CARD_MAX else None
+
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def gift_card_order_view(request):
+    """Starts the payment: a Razorpay order for the gift card's amount,
+    marked as a gift card for this customer."""
+    amount = gift_card_amount(request.data.get("amount"))
+    if amount is None:
+        return Response({"error": f"Pick an amount from Rs.{GIFT_CARD_MIN:.0f} to Rs.{GIFT_CARD_MAX:.0f}"},
+                        status=status.HTTP_400_BAD_REQUEST)
+    try:
+        order = client.order.create({
+            "amount": int(amount * 100),
+            "currency": "INR",
+            "payment_capture": 1,
+            "notes": {"purpose": GIFT_CARD_PURPOSE, "user_id": str(request.user.id)},
+        })
+    except Exception as e:
+        print(f"Gift card payment could not be started: {e}")
+        return Response({"error": "Payment could not be started. Please try again."}, status=502)
+    return Response({
+        "order_id": order["id"],
+        "amount": order["amount"],
+        "currency": order["currency"],
+        "key": settings.RAZORPAY_KEY_ID,
+    })
+
+
+@api_view(["POST"])
+@authentication_classes([JWTAuthentication])
+@permission_classes([IsAuthenticated])
+def gift_card_buy_view(request):
+    """Makes the gift card once the payment is checked. The amount is what
+    Razorpay says was paid on a gift card order for this customer, never a
+    number from the browser. A retry returns the card already made."""
+    order_id = request.data.get("razorpay_order_id") or ""
+    payment_id = request.data.get("razorpay_payment_id") or ""
+    if not order_id or not payment_id or not razorpay_signature_valid(
+        order_id, payment_id, request.data.get("razorpay_signature", "")
+    ):
+        return Response({"error": "Payment could not be verified"}, status=status.HTTP_400_BAD_REQUEST)
+
+    existing = GiftVoucher.objects.filter(razorpay_payment_id=payment_id).first()
+    if existing:
+        if existing.purchased_by_id != request.user.id:
+            return Response({"error": "Payment could not be verified"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(gift_card_data(existing, request.user))
+
+    try:
+        order = client.order.fetch(order_id)
+    except Exception as e:
+        print(f"Gift card order {order_id} could not be fetched: {e}")
+        return Response({"error": "Payment could not be checked. Please contact us with your payment id."},
+                        status=502)
+    notes = order.get("notes") or {}
+    if notes.get("purpose") != GIFT_CARD_PURPOSE or notes.get("user_id") != str(request.user.id):
+        return Response({"error": "This payment is not for a gift card"}, status=status.HTTP_400_BAD_REQUEST)
+    paid = Decimal(int(order.get("amount_paid") or 0)) / 100
+    if paid <= 0 or paid < Decimal(int(order.get("amount") or 0)) / 100:
+        return Response({"error": "Payment is not complete yet"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            card = GiftVoucher.objects.create(
+                amount=paid,
+                purchased_by=request.user,
+                razorpay_order_id=order_id,
+                razorpay_payment_id=payment_id,
+                valid_to=timezone.now() + timedelta(days=GIFT_CARD_VALID_DAYS),
+                note=f"Bought online by {request.user.get_full_name() or request.user.email or request.user.username}",
+            )
+    except IntegrityError:
+        card = GiftVoucher.objects.get(razorpay_payment_id=payment_id)
+    return Response(gift_card_data(card, request.user), status=status.HTTP_201_CREATED)

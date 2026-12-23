@@ -73,6 +73,14 @@ export default function Header({ toggleCart }) {
           </div>
 
           <div className="site-nav-actions">
+            <a className="site-nav-btn" href={getUrlWithAgentId("/gift-cards")} aria-label="Gift cards">
+              <i className="bi bi-credit-card-2-front"></i>
+              <span className="site-nav-btn-label">Gift Cards</span>
+            </a>
+            <a className="site-nav-btn" href={getUrlWithAgentId("/referral")} aria-label="Refer and earn">
+              <i className="bi bi-gift"></i>
+              <span className="site-nav-btn-label">Refer & Earn</span>
+            </a>
             <a className="site-nav-btn" href={getUrlWithAgentId("/profile")} aria-label="Account">
               <i className="bi bi-person"></i>
               <span className="site-nav-btn-label">Account</span>
@@ -177,6 +185,26 @@ export default function Header({ toggleCart }) {
             </div>
 
             <div className="mobile-sidebar-foot">
+              <a
+                className={`mobile-sidebar-link ${activeClass("/gift-cards")}`}
+                href={getUrlWithAgentId("/gift-cards")}
+              >
+                <span className="mobile-sidebar-thumb">
+                  <i className="bi bi-credit-card-2-front"></i>
+                </span>
+                <span className="mobile-sidebar-label">Gift Cards</span>
+                <i className="bi bi-chevron-right"></i>
+              </a>
+              <a
+                className={`mobile-sidebar-link ${activeClass("/referral")}`}
+                href={getUrlWithAgentId("/referral")}
+              >
+                <span className="mobile-sidebar-thumb">
+                  <i className="bi bi-gift"></i>
+                </span>
+                <span className="mobile-sidebar-label">Refer & Earn / Wallet</span>
+                <i className="bi bi-chevron-right"></i>
+              </a>
               <a
                 className={`mobile-sidebar-link ${activeClass("/profile")}`}
                 href={getUrlWithAgentId("/profile")}

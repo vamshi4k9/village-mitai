@@ -7,7 +7,7 @@ import Header from './components/Header';
 import Items from './components/Items';
 import Footer from './components/Footer';
 import CartPopup from './components/CartPopup';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Contact from './components/Contact';
 import About from './components/About';
 import Privacy from './components/Privacy';
@@ -34,12 +34,21 @@ import DeliveryDashboard from './components/Dashboards/DeliveryDashboard';
 import ProtectedRoute from './ProtectedRoute';
 import ScrollToTop from "./components/ScrollToTop";
 import RouteLoader from "./components/Loader";
+import ReferralPage from "./components/ReferralPage";
+import GiftCardsPage from "./components/GiftCardsPage";
+import ReferralPrompt from "./components/ReferralPrompt";
+import { captureReferralFromUrl } from "./utils/referral";
 
 
 function App() {
   const [isCartOpen, setIsCartOpen] = useState(false);
   const { getUrlWithAgentId } = useAgentId();
   const location = useLocation();
+
+  // a friend's referral link (?ref=CODE): keep the code for sign-up
+  useEffect(() => {
+    captureReferralFromUrl(location.search);
+  }, [location.search]);
 
   const toggleCart = () => {
     setIsCartOpen(!isCartOpen);
@@ -52,6 +61,7 @@ function App() {
   return (
     <CartProvider>
       <RouteLoader />
+      <ReferralPrompt />
       <div className="App">
         {!shouldHideLayout && <Header toggleCart={toggleCart} />}
         {!shouldHideLayout && <CartPopup isOpen={isCartOpen} toggleCart={toggleCart} />}
@@ -79,6 +89,8 @@ function App() {
           <Route path="/agent-page" element={<AgentPage />} />
           <Route path="/agent-dashboard" element={<AgentDashboard />} />
           <Route path="/catalogue" element={<AppCatalogue />} />
+          <Route path="/referral" element={<ReferralPage />} />
+          <Route path="/gift-cards" element={<GiftCardsPage />} />
           <Route
             path="/admin/dashboard"
             element={

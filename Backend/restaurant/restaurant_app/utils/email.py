@@ -30,7 +30,8 @@ LINK = "#1a5fb4"
 LINK_STYLE = f"color:{LINK};text-decoration:underline;"
 
 COUPON_TYPES = {"percent": "Percent off", "fixed": "Fixed amount off", "bogo": "Buy X Get Y Free"}
-PAYMENT_LABELS = {"CASH": "Cash on Delivery", "UPI": "Paid online (UPI)", "CARD": "Card", "ONLINE": "Paid online"}
+PAYMENT_LABELS = {"CASH": "Cash on Delivery", "UPI": "Paid online (UPI)", "CARD": "Card", "ONLINE": "Paid online",
+                  "WALLET": "Paid from wallet"}
 
 
 def rs(amount):
@@ -234,6 +235,19 @@ def build_order_email(invoice, transactions):
     item_count = 0
     for txn in transactions:
         qty = txn.quantity
+        if txn.is_reward:
+            # free pack claimed from the customer's referral rewards
+            item_rows += f"""
+        <tr>
+          <td style="padding:10px 8px;border-bottom:1px solid {BORDER};color:{BROWN};">
+            <strong>{escape(txn.item.name)}</strong><br>
+            <span style="color:{MUTED};font-size:12px;">{describe_quantity(txn)}</span>
+          </td>
+          <td align="right" style="padding:10px 8px;border-bottom:1px solid {BORDER};color:{GREEN};white-space:nowrap;">
+            <strong>FREE</strong><br><span style="font-size:12px;">Referral reward</span>
+          </td>
+        </tr>"""
+            continue
         selling = txn.item_amount * qty
         mrp_unit = txn.mrp_price if txn.mrp_price is not None else txn.item_amount
         mrp = mrp_unit * qty
@@ -288,6 +302,13 @@ def build_order_email(invoice, transactions):
             rs(invoice.packing_charge) if invoice.packing_charge > 0 else f'<span style="color:{GREEN};">FREE</span>',
         ))
     summary.append(summary_row("Total", rs(invoice.net_amount), BROWN, bold=True, top_border=True))
+    if invoice.reward_discount:
+        summary.append(summary_row("Referral reward", f"- {rs(invoice.reward_discount)}", GREEN))
+    if invoice.wallet_amount:
+        summary.append(summary_row("Paid from wallet", f"- {rs(invoice.wallet_amount)}", GREEN))
+    if (invoice.reward_discount or invoice.wallet_amount) and invoice.amount_due > 0:
+        label = "To collect in cash" if invoice.payment_mode == "CASH" else "Paid online"
+        summary.append(summary_row(label, rs(invoice.amount_due), BROWN, bold=True))
 
     button = (
         f'display:inline-block;padding:10px 16px;border-radius:6px;font-weight:600;'
@@ -360,7 +381,13 @@ def build_order_email(invoice, transactions):
 def send_order_confirmation_email(invoice, transactions):
     subject, html_content = build_order_email(invoice, transactions)
 
+    # every store's orders go to the Notification emails; each store's own
+    # emails get that store's orders
     recipient_emails = list(NotificationEmail.objects.values_list("email", flat=True))
+    if invoice.store:
+        recipient_emails += invoice.store.order_email_list()
+    seen = set()
+    recipient_emails = [e for e in recipient_emails if not (e.lower() in seen or seen.add(e.lower()))]
     if not recipient_emails:
         print("No notification emails set up; order email not sent")
         return False

@@ -7,6 +7,7 @@ from django.db.models import Q
 from .models import Customer, StaffUser, STAFF_ACCOUNT_ROLES
 from .models import Category, DeliveryFeeConfig, Item, NotificationEmail, Order, OrderItem, Banner, Invoice, Transaction, Address , Cart, UserProfile, Coupon
 from .models import APIRequestLog, SiteConfig, StoreLocation, DeliveryCharge, Review, ReviewImage, AgentCustomerEntry, ItemImage
+from .models import ReferralCampaign, GiftVoucher, WalletEntry
 from django.utils.html import format_html, format_html_join
 # Register your models here.
 @admin.register(Category)
@@ -45,11 +46,14 @@ admin.site.register(OrderItem)
 
 @admin.register(Invoice)
 class InvoiceAdmin(admin.ModelAdmin):
-    readonly_fields = ("delivered_at", "delivery_proof_preview", "delivered_location_link")
+    readonly_fields = ("delivered_at", "delivery_proof_preview", "delivered_location_link",
+                       "delivery_paid_to", "delivery_pay", "delivery_pay_type", "delivery_pay_rate",
+                       "wallet_amount", "reward_discount")
     exclude = ("delivered_by",)
     list_display = ("id", "order_number", "order_date", "order_type", "store", "status", "payment_mode", "net_amount",
-                    "coupon_code", "agent", "agent_commission", "registration_agent", "registration_commission")
-    list_filter = ("order_type", "store", "status", "payment_mode", "agent", "registration_agent")
+                    "coupon_code", "agent", "agent_commission", "registration_agent", "registration_commission",
+                    "assigned_to", "delivery_paid_to", "delivery_pay", "wallet_amount")
+    list_filter = ("order_type", "store", "status", "payment_mode", "agent", "registration_agent", "assigned_to")
     search_fields = ("order_number", "coupon_code")
 
     @admin.display(description="Delivery photos")
@@ -127,7 +131,7 @@ class CouponAdmin(admin.ModelAdmin):
 
 @admin.register(StoreLocation)
 class StoreLocationAdmin(admin.ModelAdmin):
-    list_display = ("name", "address", "latitude", "longitude", "max_delivery_km", "is_active")
+    list_display = ("name", "address", "latitude", "longitude", "max_delivery_km", "order_emails", "is_active")
     list_editable = ("max_delivery_km", "is_active")
     search_fields = ("name", "address")
 
@@ -159,6 +163,8 @@ def save_staff_profile(user, data):
             "commission_percent": data.get("commission_percent") or 0,
             "registration_commission_percent": data.get("registration_commission_percent") or 0,
             "registration_commission_days": data.get("registration_commission_days") or None,
+            "delivery_pay_type": data.get("delivery_pay_type") or "flat",
+            "delivery_pay_value": data.get("delivery_pay_value") or 0,
         },
     )
     profile = UserProfile.objects.get(user=user)
@@ -190,6 +196,14 @@ class StaffFieldsMixin(forms.Form):
         max_digits=5, decimal_places=2, required=False, initial=0, label="Registration commission %",
         help_text="Agents: % of the items paid, on orders from customers the agent registered "
                   "(matched by email or mobile). If an order also uses the agent's coupon, only the higher one is paid.",
+    )
+    delivery_pay_type = forms.ChoiceField(
+        choices=UserProfile.DELIVERY_PAY_CHOICES, required=False, initial="flat", label="Delivery pay",
+        help_text="Delivery people: paid per delivered order, a flat amount or a % of the order total.",
+    )
+    delivery_pay_value = forms.DecimalField(
+        max_digits=8, decimal_places=2, required=False, initial=0, label="Delivery pay amount / %",
+        help_text="Rs. per order for a flat amount, or the % of the order total.",
     )
     registration_commission_days = forms.IntegerField(
         min_value=1, required=False, label="Registration commission active days",
@@ -225,6 +239,8 @@ class StaffChangeForm(StaffFieldsMixin, UserChangeForm):
             self.initial["commission_percent"] = profile.commission_percent
             self.initial["registration_commission_percent"] = profile.registration_commission_percent
             self.initial["registration_commission_days"] = profile.registration_commission_days
+            self.initial["delivery_pay_type"] = profile.delivery_pay_type
+            self.initial["delivery_pay_value"] = profile.delivery_pay_value
             self.initial["stores"] = list(profile.stores.values_list("id", flat=True))
 
     def save(self, commit=True):
@@ -241,13 +257,14 @@ class StaffUserAdmin(UserAdmin):
     add_form = StaffCreationForm
     add_fieldsets = (
         (None, {"fields": ("username", "role", "stores", "commission_percent", "registration_commission_percent",
-                           "registration_commission_days", "phone", "first_name",
+                           "registration_commission_days", "delivery_pay_type", "delivery_pay_value", "phone", "first_name",
                            "last_name", "email", "is_staff", "password1", "password2")}),
     )
     fieldsets = (
         (None, {"fields": ("username", "password")}),
         ("Details", {"fields": ("role", "stores", "commission_percent", "registration_commission_percent",
-                           "registration_commission_days", "phone", "first_name", "last_name",
+                           "registration_commission_days", "delivery_pay_type", "delivery_pay_value",
+                           "phone", "first_name", "last_name",
                                 "email", "is_staff", "is_active")}),
         ("Django admin access", {"classes": ("collapse",),
                                  "fields": ("is_superuser", "groups", "user_permissions")}),
@@ -276,9 +293,13 @@ class StaffUserAdmin(UserAdmin):
             return ", ".join(names)
         return "All stores" if profile.role == "admin" or obj.is_superuser else "None"
 
-    @admin.display(description="Commission % (coupon / registration)")
+    @admin.display(description="Commission / delivery pay")
     def commission(self, obj):
         profile = getattr(obj, "userprofile", None)
+        if profile and profile.role == "delivery":
+            if profile.delivery_pay_type == "percent":
+                return f"{profile.delivery_pay_value}% per order"
+            return f"Rs.{profile.delivery_pay_value} per order"
         if not profile or profile.role != "agent":
             return "-"
         days = f", {profile.registration_commission_days} days" if profile.registration_commission_days else ""
@@ -344,12 +365,22 @@ class CustomerAdmin(UserAdmin):
         ("Activity", {"fields": ("last_login", "date_joined")}),
     )
     list_display = ("username", "first_name", "last_name", "email", "customer_phone",
-                    "is_active", "date_joined")
+                    "referral_code", "referred_by", "is_active", "date_joined")
     list_filter = ("is_active",)
     search_fields = ("username", "first_name", "last_name", "email", "userprofile__phone")
 
     def get_queryset(self, request):
         return super().get_queryset(request).exclude(staff_filter()).select_related("userprofile").distinct()
+
+    @admin.display(description="Referral code")
+    def referral_code(self, obj):
+        profile = getattr(obj, "userprofile", None)
+        return profile.referral_code if profile and profile.referral_code else "-"
+
+    @admin.display(description="Referred by")
+    def referred_by(self, obj):
+        profile = getattr(obj, "userprofile", None)
+        return profile.referred_by if profile and profile.referred_by else "-"
 
     @admin.display(description="Phone")
     def customer_phone(self, obj):
@@ -468,3 +499,62 @@ class AgentCustomerEntryAdmin(admin.ModelAdmin):
     list_display = ("customer_name", "customer_phone", "customer_email", "agent", "area", "pincode", "created_at")
     list_filter = ("agent",)
     search_fields = ("customer_name", "customer_phone", "customer_email", "agent__username")
+
+
+# ---- referrals, wallet and gift vouchers ----------------------------------
+
+@admin.register(ReferralCampaign)
+class ReferralCampaignAdmin(admin.ModelAdmin):
+    list_display = ("name", "reward_type", "reward_summary", "is_active", "running", "starts_at", "ends_at", "rewards_given")
+    list_filter = ("is_active", "reward_type")
+    list_editable = ("is_active",)
+    filter_horizontal = ("categories", "items")
+    fieldsets = (
+        (None, {"fields": ("name", "description", "is_active", "starts_at", "ends_at")}),
+        ("Reward", {"fields": ("reward_type", "reward_weight", "reward_amount", "categories", "items"),
+                    "description": "Free sweets: the customer picks one item of this weight. "
+                                   "Money off: the amount comes off these items. "
+                                   "Leave categories and items empty to allow every item. "
+                                   "When several campaigns run at once, the one that started last is used."}),
+    )
+
+    @admin.display(description="Reward")
+    def reward_summary(self, obj):
+        return obj.describe()
+
+    @admin.display(description="Running now", boolean=True)
+    def running(self, obj):
+        return obj.is_running
+
+    @admin.display(description="Rewards given")
+    def rewards_given(self, obj):
+        return obj.rewards.count()
+
+
+@admin.register(GiftVoucher)
+class GiftVoucherAdmin(admin.ModelAdmin):
+    list_display = ("code", "pin", "amount", "is_active", "valid_to", "purchased_by", "redeemed_by",
+                    "redeemed_at", "failed_attempts", "created_at")
+    list_filter = ("is_active",)
+    search_fields = ("code", "note", "redeemed_by__email", "purchased_by__email", "razorpay_payment_id")
+    readonly_fields = ("redeemed_by", "redeemed_at", "purchased_by", "razorpay_order_id", "razorpay_payment_id")
+    actions = ["make_ten_more"]
+
+    @admin.action(description="Make 10 more vouchers like the selected one")
+    def make_ten_more(self, request, queryset):
+        source = queryset.first()
+        for _ in range(10):
+            GiftVoucher.objects.create(amount=source.amount, valid_to=source.valid_to, note=source.note)
+        self.message_user(request, f"10 vouchers of Rs.{source.amount} made.")
+
+
+@admin.register(WalletEntry)
+class WalletEntryAdmin(admin.ModelAdmin):
+    list_display = ("user", "kind", "amount", "reward", "campaign", "claimed_invoice", "invoice", "created_at")
+    list_filter = ("kind", "reward_type", "campaign")
+    search_fields = ("user__email", "user__username", "note")
+    raw_id_fields = ("user", "claimed_invoice", "invoice", "referral_for", "voucher")
+
+    @admin.display(description="Reward")
+    def reward(self, obj):
+        return obj.describe() if obj.is_reward else "-"

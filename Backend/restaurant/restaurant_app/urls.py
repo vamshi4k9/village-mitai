@@ -3,6 +3,8 @@ from .views import BannerListView, CategoryViewSet, CreateReviewView, DeliverOrd
 from rest_framework.routers import DefaultRouter
 from .views import SendOTPView, VerifyOTPView, RegisterView, ProfileView, GoogleLoginView, AddressView, AddressDetailView, CreateOrderView, get_user_orders, get_total_order_value, get_order_details, get_all_transactions_and_invoices, create_order, verify_payment
 from .views import AssignDeliveryView, delivery_staff_list
+from .views import referral_campaigns, wallet_view, redeem_voucher_view, apply_referral_view, delivery_location_view, delivery_earnings_view
+from .views import gift_cards_view, gift_card_order_view, gift_card_buy_view
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 
@@ -63,4 +65,13 @@ urlpatterns = [
     path("api/delivery-dates/", delivery_dates_view, name="delivery-dates"),
     path("api/site-config/", get_site_config),
     path("api/cancel-order/<int:invoice_id>/", cancel_order, name="cancel-order"),
+    path("api/referral/campaigns/", referral_campaigns, name="referral-campaigns"),
+    path("api/referral/apply/", apply_referral_view, name="referral-apply"),
+    path("api/wallet/", wallet_view, name="wallet"),
+    path("api/wallet/redeem-voucher/", redeem_voucher_view, name="redeem-voucher"),
+    path("api/delivery/location/", delivery_location_view, name="delivery-location"),
+    path("api/delivery/earnings/", delivery_earnings_view, name="delivery-earnings"),
+    path("api/gift-cards/", gift_cards_view, name="gift-cards"),
+    path("api/gift-cards/order/", gift_card_order_view, name="gift-card-order"),
+    path("api/gift-cards/buy/", gift_card_buy_view, name="gift-card-buy"),
 ]
