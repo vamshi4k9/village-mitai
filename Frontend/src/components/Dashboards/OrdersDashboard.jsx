@@ -9,7 +9,7 @@ import { getStaffToken } from "../../utils/staffAuth";
 const SUBTITLES = {
   Admin: "All orders, from preparation to delivery",
   Maker: "Orders being prepared",
-  Delivery: "Orders to deliver. Delivered orders move to your earnings.",
+  Delivery: "Orders to deliver. Delivered orders stay here for 24 hours, then move to your earnings.",
 };
 
 // The order page behind the Admin, Maker and Delivery dashboards. All three
@@ -97,9 +97,9 @@ function OrdersDashboard({ userRole, top = null }) {
         </div>
       ) : (
         <TableView
-          // a delivered order leaves the delivery person's list straight away
-          // (it moves to their earnings, without the customer's details)
-          invoices={userRole === "Delivery" ? invoices.filter((inv) => inv.status !== "DELIVERED") : invoices}
+          // for delivery staff the server sends delivered orders for 24 hours,
+          // then they leave the list (still counted on the earnings page)
+          invoices={invoices}
           setInvoices={setInvoices}
           userRole={userRole}
         />

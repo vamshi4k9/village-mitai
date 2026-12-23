@@ -1,3 +1,4 @@
+import re
 import secrets
 import uuid
 from django.db import IntegrityError, transaction
@@ -1078,9 +1079,15 @@ class ReferralCampaign(models.Model):
         return f"{self.name}: {self.describe()}"
 
 
+def normalize_voucher_code(code):
+    """A gift card code as typed: spaces and dashes dropped, upper case, so
+    "1234 5678 9012 3456" and "1234-5678-9012-3456" both match."""
+    return re.sub(r"[\s-]", "", str(code or "")).upper()
+
+
 def generate_voucher_code():
-    chars = UserProfile.REFERRAL_CODE_CHARS
-    return "GV" + "".join(secrets.choice(chars) for _ in range(8))
+    # a 16 digit card number, never starting with 0
+    return str(secrets.choice("123456789")) + "".join(secrets.choice("0123456789") for _ in range(15))
 
 
 def generate_gift_pin():
@@ -1097,7 +1104,7 @@ class GiftVoucher(models.Model):
 
     code = models.CharField(
         max_length=20, unique=True, blank=True,
-        help_text="Leave empty to make one automatically."
+        help_text="16 digit card number. Leave empty to make one automatically."
     )
     pin = models.CharField(
         max_length=6, blank=True,
@@ -1136,7 +1143,7 @@ class GiftVoucher(models.Model):
     def save(self, *args, **kwargs):
         if not self.pin:
             self.pin = generate_gift_pin()
-        self.code = (self.code or "").strip().upper()
+        self.code = normalize_voucher_code(self.code)
         if not self.code:
             code = generate_voucher_code()
             while GiftVoucher.objects.filter(code=code).exists():
@@ -1144,8 +1151,13 @@ class GiftVoucher(models.Model):
             self.code = code
         super().save(*args, **kwargs)
 
+    @property
+    def display_code(self):
+        """The code in groups of 4, as printed on a card."""
+        return " ".join(self.code[i:i + 4] for i in range(0, len(self.code), 4))
+
     def __str__(self):
-        return f"{self.code} (Rs.{self.amount})"
+        return f"{self.display_code} (Rs.{self.amount})"
 
 
 class WalletEntry(models.Model):

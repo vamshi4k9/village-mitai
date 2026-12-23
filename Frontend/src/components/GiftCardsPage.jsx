@@ -6,6 +6,7 @@ import { getValidAccessToken } from "../utils/auth";
 import { formatRs } from "../utils/orderTotals";
 import { CartContext } from "./CartContext";
 import GoogleLoginButton from "./GoogleLoginButton";
+import GiftCardRedeemForm, { formatGiftCode } from "./GiftCardRedeemForm";
 import "../styles/Referral.css";
 
 const formatDate = (value) =>
@@ -18,22 +19,26 @@ const STATUS_LABELS = {
   locked: "Locked (wrong PINs)",
 };
 
-// One gift card as a card: code, PIN, amount and expiry
+// One gift card as a card: number, PIN (hidden until shown), amount and expiry
 function GiftCard({ card, onCopy, onRedeem, busy }) {
+  const [showPin, setShowPin] = useState(false);
+  const code = formatGiftCode(card.code);
   return (
     <div className={`gc-card ${card.status !== "active" ? "used" : ""}`}>
       <div className="gc-card-top">
         <span className="gc-brand">Village Mitai Gift Card</span>
         <span className="gc-amount">{formatRs(card.amount).replace(".00", "")}</span>
       </div>
-      <div className="gc-field">
-        <span>Code</span>
-        <strong>{card.code}</strong>
-      </div>
+      <div className="gc-chip" aria-hidden="true"></div>
+      <div className="gc-number">{code}</div>
       {card.pin && (
         <div className="gc-field">
           <span>PIN</span>
-          <strong>{card.pin}</strong>
+          <strong>{showPin ? card.pin : "\u2022\u2022\u2022\u2022\u2022\u2022"}</strong>
+          <button type="button" className="gc-eye light" onClick={() => setShowPin((v) => !v)}
+                  aria-label={showPin ? "Hide PIN" : "Show PIN"} title={showPin ? "Hide PIN" : "Show PIN"}>
+            <i className={`bi ${showPin ? "bi-eye-slash" : "bi-eye"}`} aria-hidden="true"></i>
+          </button>
         </div>
       )}
       <div className="gc-card-foot">
@@ -43,7 +48,7 @@ function GiftCard({ card, onCopy, onRedeem, busy }) {
       {card.status === "active" && (
         <div className="gc-actions">
           <button type="button" className="ref-btn secondary"
-                  onClick={() => onCopy(`Village Mitai gift card worth ${formatRs(card.amount)}\nCode: ${card.code}\nPIN: ${card.pin}\nValid till ${formatDate(card.valid_to)}\nRedeem at ${window.location.origin}/gift-cards`)}>
+                  onClick={() => onCopy(`Village Mitai gift card worth ${formatRs(card.amount)}\nCard number: ${code}\nPIN: ${card.pin}\nValid till ${formatDate(card.valid_to)}\nRedeem at ${window.location.origin}/gift-cards`)}>
             <i className="bi bi-copy" aria-hidden="true"></i> Copy to Share
           </button>
           <button type="button" className="ref-btn" disabled={busy} onClick={() => onRedeem(card.code, card.pin)}>
@@ -64,8 +69,6 @@ export default function GiftCardsPage() {
   const [buyError, setBuyError] = useState("");
   const [buying, setBuying] = useState(false);
   const [newCard, setNewCard] = useState(null);
-  const [code, setCode] = useState("");
-  const [pin, setPin] = useState("");
   const [redeemMsg, setRedeemMsg] = useState(null);
   const [redeeming, setRedeeming] = useState(false);
 
@@ -150,8 +153,6 @@ export default function GiftCardsPage() {
         SESSION_TOKEN
       );
       setRedeemMsg({ ok: true, text: `${res.data.message}. Wallet balance: ${formatRs(res.data.balance)}` });
-      setCode("");
-      setPin("");
       if (newCard && newCard.code === redeemCode) setNewCard(null);
       load();
     } catch (err) {
@@ -166,7 +167,7 @@ export default function GiftCardsPage() {
     <div className="ref-page">
       <div className="ref-hero">
         <h1 className="page-title">Gift Cards</h1>
-        <p>Give the gift of sweets. Buy a gift card, share its code and PIN, and they add it to their wallet.</p>
+        <p>Give the gift of sweets. Buy a gift card, share its number and PIN, and they add it to their wallet.</p>
       </div>
 
       {signedIn === false ? (
@@ -197,7 +198,7 @@ export default function GiftCardsPage() {
               </div>
             </div>
             <p className="ref-small">
-              Valid for {config ? Math.round(config.valid_days / 30) : 12} months from purchase. Comes with a code and a 6 digit PIN.
+              Valid for {config ? Math.round(config.valid_days / 30) : 12} months from purchase. Comes with a 16 digit card number and a 6 digit PIN.
             </p>
             <button type="button" className="ref-btn gc-buy" onClick={buy} disabled={buying || !signedIn}>
               {buying ? "Please wait..." : `Pay Rs.${Number(amount) || 0}`}
@@ -207,15 +208,8 @@ export default function GiftCardsPage() {
 
           <div className="ref-card">
             <h3 className="section-title">Redeem a Gift Card</h3>
-            <p className="ref-small">Got a gift card? Enter its code and PIN to add the money to your wallet.</p>
-            <form className="gc-redeem" onSubmit={(e) => { e.preventDefault(); redeem(code, pin); }}>
-              <input value={code} placeholder="Gift card code" aria-label="Gift card code"
-                     onChange={(e) => { setCode(e.target.value.toUpperCase()); setRedeemMsg(null); }} />
-              <input value={pin} placeholder="PIN" aria-label="PIN" inputMode="numeric" maxLength={6}
-                     type="password" autoComplete="off"
-                     onChange={(e) => { setPin(e.target.value.replace(/\D/g, "")); setRedeemMsg(null); }} />
-              <button className="ref-btn" disabled={redeeming}>{redeeming ? "Adding..." : "Add to Wallet"}</button>
-            </form>
+            <p className="ref-small">Got a gift card? Enter its 16 digit number and 6 digit PIN to add the money to your wallet.</p>
+            <GiftCardRedeemForm onRedeemed={load} />
             {redeemMsg && <p className={redeemMsg.ok ? "ref-ok" : "referral-error"}>{redeemMsg.text}</p>}
             <p className="ref-small">Use your wallet on any order at checkout. See it on <Link to="/referral">Refer & Earn</Link>.</p>
           </div>
@@ -223,7 +217,7 @@ export default function GiftCardsPage() {
           {newCard && (
             <div className="ref-card ref-wide">
               <h3 className="section-title">Your New Gift Card</h3>
-              <p className="ref-small">Keep the code and PIN safe: anyone who has both can use the card.</p>
+              <p className="ref-small">Keep the card number and PIN safe: anyone who has both can use the card.</p>
               <GiftCard card={newCard} onCopy={copy} onRedeem={redeem} busy={redeeming} />
             </div>
           )}

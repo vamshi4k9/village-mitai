@@ -7,6 +7,7 @@ import { formatRs } from "../utils/orderTotals";
 import { referralLink } from "../utils/referral";
 import { CartContext } from "./CartContext";
 import GoogleLoginButton from "./GoogleLoginButton";
+import GiftCardRedeemForm from "./GiftCardRedeemForm";
 import "../styles/Referral.css";
 
 const formatDate = (value) =>
@@ -44,9 +45,6 @@ export default function ReferralPage() {
   const [wallet, setWallet] = useState(null);
   const [needsLogin, setNeedsLogin] = useState(false);
   const [loginError, setLoginError] = useState("");
-  const [voucher, setVoucher] = useState("");
-  const [voucherPin, setVoucherPin] = useState("");
-  const [voucherMsg, setVoucherMsg] = useState(null);
   const [friendCode, setFriendCode] = useState("");
   const [friendMsg, setFriendMsg] = useState(null);
   const [busy, setBusy] = useState("");
@@ -98,25 +96,6 @@ export default function ReferralPage() {
     } else {
       window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener");
     }
-  };
-
-  const redeemVoucher = async (e) => {
-    e.preventDefault();
-    if (!voucher.trim() || !voucherPin.trim()) {
-      setVoucherMsg({ ok: false, text: "Enter the gift card code and PIN" });
-      return;
-    }
-    setBusy("voucher");
-    try {
-      const res = await axios.post(`${API_BASE_URL}/wallet/redeem-voucher/`, { code: voucher.trim(), pin: voucherPin.trim() }, SESSION_TOKEN);
-      setVoucherMsg({ ok: true, text: res.data.message });
-      setVoucher("");
-      setVoucherPin("");
-      loadWallet();
-    } catch (err) {
-      setVoucherMsg({ ok: false, text: err.response?.data?.error || "Could not add the voucher" });
-    }
-    setBusy("");
   };
 
   const applyFriendCode = async (e) => {
@@ -205,20 +184,13 @@ export default function ReferralPage() {
             <h3 className="section-title">Wallet</h3>
             <p className="ref-balance">{formatRs(wallet.balance)}</p>
             <p className="ref-small">Use your wallet balance on any order at checkout.</p>
-            <form className="ref-inline-form" onSubmit={redeemVoucher}>
-              <label htmlFor="voucher-code">
-                Have a gift card? <Link to="/gift-cards">Buy one for a friend</Link>
-              </label>
-              <div>
-                <input id="voucher-code" value={voucher} placeholder="Gift card code"
-                       onChange={(e) => { setVoucher(e.target.value.toUpperCase()); setVoucherMsg(null); }} />
-                <input value={voucherPin} placeholder="PIN" aria-label="Gift card PIN" type="password"
-                       inputMode="numeric" maxLength={6} autoComplete="off" style={{ maxWidth: 90 }}
-                       onChange={(e) => { setVoucherPin(e.target.value.replace(/\D/g, "")); setVoucherMsg(null); }} />
-                <button className="ref-btn secondary" disabled={busy === "voucher"}>Add to Wallet</button>
+            <div className="gc-wallet-redeem">
+              <div className="gc-wallet-redeem-head">
+                <span><i className="bi bi-gift" aria-hidden="true"></i> Have a gift card?</span>
+                <Link to="/gift-cards">Buy one for a friend</Link>
               </div>
-              {voucherMsg && <p className={voucherMsg.ok ? "ref-ok" : "referral-error"}>{voucherMsg.text}</p>}
-            </form>
+              <GiftCardRedeemForm compact onRedeemed={loadWallet} />
+            </div>
           </div>
 
           <div className="ref-card ref-wide">

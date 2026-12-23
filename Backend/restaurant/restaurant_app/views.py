@@ -117,14 +117,33 @@ def staff_role(user):
     return profile.role if profile else None
 
 
+# hours a delivered order stays on the delivery person's dashboard; after
+# that it leaves their list (the order itself is kept, and still counts on
+# their earnings page)
+DELIVERED_VISIBLE_HOURS = getattr(settings, "DELIVERED_VISIBLE_HOURS", 24)
+
+
+def delivered_cutoff():
+    return timezone.now() - timedelta(hours=DELIVERED_VISIBLE_HOURS)
+
+
+def hidden_from_delivery(invoice):
+    """Delivered more than DELIVERED_VISIBLE_HOURS ago (or with no delivery
+    time, from before it was recorded)."""
+    return invoice.status == "DELIVERED" and (
+        invoice.delivered_at is None or invoice.delivered_at < delivered_cutoff()
+    )
+
+
 def staff_can_see_invoice(user, invoice):
     scope = staff_store_scope(user)
     if scope is None:
         return False
-    # a delivery person sees only the orders given to them, and only until
-    # they are delivered: then the customer's details leave their dashboard
+    # a delivery person sees only the orders given to them, and a delivered
+    # one for DELIVERED_VISIBLE_HOURS: then the customer's details leave
+    # their dashboard
     if staff_role(user) == "delivery":
-        return invoice.assigned_to_id == user.id and invoice.status != "DELIVERED"
+        return invoice.assigned_to_id == user.id and not hidden_from_delivery(invoice)
     return scope == ALL_STORES or invoice.store_id in scope
 
 
@@ -1167,6 +1186,10 @@ class InvoiceDetailView(APIView):
         if invoice is None or not staff_can_see_invoice(request.user, invoice):
             return Response({"error": "Invoice not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        # delivery staff see a delivered order for a while, read only
+        if invoice.status == "DELIVERED" and staff_role(request.user) == "delivery":
+            return Response({"error": "This order is already delivered"}, status=status.HTTP_400_BAD_REQUEST)
+
         new_status = request.data.get('status')
         valid_statuses = {value for value, _ in Invoice.STATUS_CHOICES}
         if new_status not in valid_statuses:
@@ -1218,6 +1241,8 @@ class DeliverOrderView(APIView):
             return Response({"error": "Invoice not found"}, status=status.HTTP_404_NOT_FOUND)
         if invoice.status == "CANCELLED":
             return Response({"error": "This order was cancelled"}, status=status.HTTP_400_BAD_REQUEST)
+        if invoice.status == "DELIVERED" and staff_role(request.user) == "delivery":
+            return Response({"error": "This order is already delivered"}, status=status.HTTP_400_BAD_REQUEST)
 
         photos = request.FILES.getlist("photos")
         if not photos:
@@ -1328,9 +1353,12 @@ def get_all_transactions_and_invoices(request):
                 .prefetch_related('transactions', 'transactions__item', 'delivery_photos')
                 .order_by("-order_date"))
     if staff_role(request.user) == "delivery":
-        # only the orders given to this delivery person, until delivered:
-        # their earnings page keeps the count and pay, without customer details
-        invoices = invoices.filter(assigned_to=request.user).exclude(status="DELIVERED")
+        # only the orders given to this delivery person; a delivered one stays
+        # for DELIVERED_VISIBLE_HOURS, then only their earnings page keeps the
+        # count and pay, without customer details. Nothing is deleted.
+        invoices = invoices.filter(assigned_to=request.user).exclude(
+            Q(status="DELIVERED") & (Q(delivered_at__lt=delivered_cutoff()) | Q(delivered_at__isnull=True))
+        )
     elif scope != ALL_STORES:
         invoices = invoices.filter(store_id__in=scope)
     serializer = StaffInvoiceSerializer(invoices, many=True, context={"proof_request": request})
