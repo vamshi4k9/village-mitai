@@ -615,14 +615,15 @@ class ReferralWalletTests(CouponTestBase):
     def test_gift_voucher_and_wallet_payment(self):
         from .models import GiftVoucher, WalletEntry
         voucher = GiftVoucher.objects.create()
-        self.assertEqual((voucher.amount, len(voucher.code)), (Decimal("500"), 10))
+        self.assertEqual(voucher.amount, Decimal("500"))
+        self.assertRegex(voucher.code, r"^[1-9][0-9]{15}$")
         self.client.force_authenticate(self.ravi)
         self.assertEqual(len(voucher.pin), 6)
         res = self.client.post("/api/wallet/redeem-voucher/", {"code": voucher.code}, format="json")
         self.assertEqual(res.status_code, 400)  # PIN needed
         res = self.client.post("/api/wallet/redeem-voucher/",
-                               {"code": voucher.code.lower(), "pin": voucher.pin}, format="json")
-        self.assertEqual(res.status_code, 200, res.data)
+                               {"code": voucher.display_code, "pin": voucher.pin}, format="json")
+        self.assertEqual(res.status_code, 200, res.data)  # typed in groups of 4
         self.assertEqual(res.data["balance"], Decimal("500"))
         res = self.client.post("/api/wallet/redeem-voucher/", {"code": voucher.code, "pin": voucher.pin}, format="json")
         self.assertEqual(res.status_code, 400)  # used once only
@@ -674,9 +675,17 @@ class DeliveryEarningsTests(TestCase):
         self.assertEqual((a.delivery_pay, b.delivery_pay), (Decimal("30.00"), Decimal("20.00")))
         open_order = self.order(self.ravi)
         self.client.force_authenticate(self.ravi)
-        ids = {row["id"] for row in self.client.get("/api/all-transactions-invoices/").data}
-        self.assertEqual(ids, {open_order.id})  # delivered order and customer details gone
+        listed = lambda: {row["id"] for row in self.client.get("/api/all-transactions-invoices/").data}
+        self.assertEqual(listed(), {open_order.id, a.id})  # delivered: still shown for 24 hours
+        self.assertEqual(self.client.get(f"/api/order-detail/{a.id}/").status_code, 200)
+        res = self.client.patch(f"/api/order-detail/{a.id}/", {"status": "OUT_FOR_DELIVERY"}, format="json")
+        self.assertEqual(res.status_code, 400)  # read only once delivered
+        Invoice.objects.filter(id=a.id).update(delivered_at=timezone.now() - timedelta(hours=23))
+        self.assertEqual(listed(), {open_order.id, a.id})
+        Invoice.objects.filter(id=a.id).update(delivered_at=timezone.now() - timedelta(hours=25))
+        self.assertEqual(listed(), {open_order.id})  # after 24 hours: order and customer details gone
         self.assertEqual(self.client.get(f"/api/order-detail/{a.id}/").status_code, 404)
+        self.assertTrue(Invoice.objects.filter(id=a.id).exists())  # hidden, never deleted
         earnings = self.client.get("/api/delivery/earnings/").data
         self.assertEqual(earnings["total"], {"earnings": Decimal("30.00"), "orders": 1})
         self.assertEqual(earnings["current_month"]["orders"], 1)

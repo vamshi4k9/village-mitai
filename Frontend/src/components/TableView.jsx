@@ -318,6 +318,8 @@ function TableView({ invoices = [], userRole, setInvoices }) {
                       updateInvoiceStatus(invoice.id, e.target.value);
                     }}
                     onClick={(e) => e.stopPropagation()}
+                    // delivery staff see a delivered order for 24 hours, read only
+                    disabled={userRole === "Delivery" && invoice.status === "DELIVERED"}
                   >
                     {!hasCurrentStatus && (
                       <option value={invoice.status} disabled>

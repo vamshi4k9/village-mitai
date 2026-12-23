@@ -157,9 +157,9 @@ def redeem_voucher(user, code, pin):
     """Adds a gift card to the user's wallet. Needs its code and PIN; a card
     locks after too many wrong PINs."""
     from django.utils.crypto import constant_time_compare
-    from ..models import GiftVoucher, WalletEntry
+    from ..models import GiftVoucher, WalletEntry, normalize_voucher_code
 
-    code = (code or "").strip().upper()
+    code = normalize_voucher_code(code)
     pin = str(pin or "").strip()
     if not code or not pin:
         raise RewardError("Enter the gift card code and PIN")
@@ -187,7 +187,7 @@ def redeem_voucher(user, code, pin):
             voucher.save(update_fields=["redeemed_by", "redeemed_at"])
             return WalletEntry.objects.create(
                 user=user, kind="voucher", amount=voucher.amount, voucher=voucher,
-                note=f"Gift card {voucher.code}",
+                note=f"Gift card {voucher.display_code}",
             )
     raise RewardError(error)
 
